@@ -394,7 +394,11 @@ static bool IsWithinSteamclient(uintptr_t ptr, uintptr_t steamBase, size_t steam
 static bool IsLikelyAppCloudEnabledSlot(void** vtable, size_t slotIndex, uintptr_t steamBase, size_t steamSize)
 {
     uintptr_t fn = reinterpret_cast<uintptr_t>(vtable[slotIndex]);
+#if defined(__aarch64__)
+    if (!IsWithinSteamclient(fn, steamBase, steamSize) || !CanReadMemory(reinterpret_cast<void*>(fn), 32))
+#else
     if (!IsWithinSteamclient(fn, steamBase, steamSize) || !CanReadMemory(reinterpret_cast<void*>(fn), 30))
+#endif
         return false;
 
     const uint8_t* p = reinterpret_cast<const uint8_t*>(fn);
@@ -427,6 +431,27 @@ static bool IsLikelyAppCloudEnabledSlot(void** vtable, size_t slotIndex, uintptr
         p[23] == 0x85 && p[24] == 0xC0 &&
         p[25] == 0x0F && p[26] == 0x84)
         return true;
+
+#if defined(__aarch64__)
+    // Pattern C (AArch64): BIsAppCloudEnabled(uint32 appId) entry sequence.
+    //   +0:  a9bc7bfd  stp x29, x30, [sp, #-0x40]!
+    //   +4:  910003fd  mov x29, sp
+    //   +8:  a90153f3  stp x19, x20, [sp, #0x10]
+    //   +12: aa0003f4  mov x20, x0            (this)
+    //   +16: 2a0103f3  mov w19, w1            (appId)
+    //   +20: 34?? 0000 cbz w1, <notfound>    (null check on appId; branch imm wildcarded)
+    //   +24: b9430282  ldr w2, [x20, #0x300]  (app-id table sentinel)
+    //   +28: 3100045f  cmn w2, #1
+    if (p[0x00] == 0xFD && p[0x01] == 0x7B && p[0x02] == 0xBC && p[0x03] == 0xA9 &&
+        p[0x04] == 0xFD && p[0x05] == 0x03 && p[0x06] == 0x00 && p[0x07] == 0x91 &&
+        p[0x08] == 0xF3 && p[0x09] == 0x53 && p[0x0A] == 0x01 && p[0x0B] == 0xA9 &&
+        p[0x0C] == 0xF4 && p[0x0D] == 0x03 && p[0x0E] == 0x00 && p[0x0F] == 0xAA &&
+        p[0x10] == 0xF3 && p[0x11] == 0x03 && p[0x12] == 0x01 && p[0x13] == 0x2A &&
+        (p[0x14] & 0x1F) == 0x01 && p[0x16] == 0x00 && p[0x17] == 0x34 &&
+        p[0x18] == 0x82 && p[0x19] == 0x02 && p[0x1A] == 0x43 && p[0x1B] == 0xB9 &&
+        p[0x1C] == 0x5F && p[0x1D] == 0x04 && p[0x1E] == 0x00 && p[0x1F] == 0x31)
+        return true;
+#endif
 
     return false;
 }

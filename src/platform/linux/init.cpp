@@ -22,6 +22,8 @@ const char* CR_GetVersion() { return CR_VERSION_STRING; }
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <signal.h>
 #include <setjmp.h>
 #include <ucontext.h>
@@ -42,6 +44,7 @@ static std::atomic<bool> g_logInitialized{false};
 static pthread_t g_initThread{};
 static bool g_initThreadStarted = false;
 static bool g_hookCleanupPending = false;
+static bool g_disabledByKillSwitch = false;
 static std::atomic<bool> g_stopInit{false};
 
 // Raw diagnostic logging (survives even if C++ runtime is broken)
@@ -115,19 +118,27 @@ static void Notify(const char* msg, bool critical = false)
     if (!NotificationsEnabled()) return;
 
     const std::string cli = XdgDataHome() + "/CloudRedirect/cloud_redirect_cli";
+    // Double-fork so the short-lived notifier is reparented to init and never
+    // lingers as a zombie child inside Steam.
     pid_t pid = fork();
     if (pid == 0) {
-        if (critical)
-            execlp("notify-send", "notify-send", "-u", "critical", "CloudRedirect", msg, nullptr);
-        else
-            execlp("notify-send", "notify-send", "-t", "5000", "-u", "normal", "CloudRedirect", msg, nullptr);
+        pid_t child = fork();
+        if (child == 0) {
+            if (critical)
+                execlp("notify-send", "notify-send", "-u", "critical", "CloudRedirect", msg, nullptr);
+            else
+                execlp("notify-send", "notify-send", "-t", "5000", "-u", "normal", "CloudRedirect", msg, nullptr);
 
-        // Steam Runtime ships libnotify but may omit notify-send.
-        execl(cli.c_str(), "cloud_redirect_cli", "--startup-notification",
-              critical ? "critical" : "normal", msg, nullptr);
-        _exit(1);
+            // Steam Runtime ships libnotify but may omit notify-send.
+            execl(cli.c_str(), "cloud_redirect_cli", "--startup-notification",
+                  critical ? "critical" : "normal", msg, nullptr);
+            _exit(1);
+        }
+        _exit(0);
     }
-    // Parent: don't wait -- reap asynchronously via SIGCHLD (default ignore)
+    if (pid > 0) {
+        while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+    }
 }
 
 static std::string GetProcessName()
@@ -181,24 +192,27 @@ static void CleanLdPreload()
 static bool RemoveInstalledHooks(bool drainPendingPlaytime)
 {
     const auto start = std::chrono::steady_clock::now();
-    bool removed = CloudHooks::BeginShutdown(drainPendingPlaytime);
+    // Stop intercepting and unhook vtables first so no new calls can enter
+    // cloud_redirect.so while we drain in-flight callers and shut down storage.
+    CloudHooks::Disable();
+    bool removed = VtableHook::RemoveCloudEnabledHook(g_cloudEnabledInfo);
+    removed = VtableHook::RemoveHooks(g_vtableInfo) && removed;
+    const auto vtablesRemoved = std::chrono::steady_clock::now();
+    removed = CloudHooks::BeginShutdown(drainPendingPlaytime) && removed;
     const auto hooksStopped = std::chrono::steady_clock::now();
-    if (g_hookCleanupPending) {
+    if (CloudHooks::StorageInitialized()) {
         CloudStorage::Shutdown();
         HttpServer::Stop();
     }
-    const auto storageStopped = std::chrono::steady_clock::now();
-    removed = VtableHook::RemoveCloudEnabledHook(g_cloudEnabledInfo) && removed;
-    removed = VtableHook::RemoveHooks(g_vtableInfo) && removed;
     g_initialized.store(false, std::memory_order_release);
     g_hookCleanupPending = !removed;
     if (drainPendingPlaytime) {
         using namespace std::chrono;
-        Log::Info("Shutdown pid=%d: hook drain=%lld ms, storage/HTTP=%lld ms, vtable cleanup=%lld ms",
+        Log::Info("Shutdown pid=%d: vtable cleanup=%lld ms, hook drain=%lld ms, storage/HTTP=%lld ms",
             getpid(),
-            static_cast<long long>(duration_cast<milliseconds>(hooksStopped - start).count()),
-            static_cast<long long>(duration_cast<milliseconds>(storageStopped - hooksStopped).count()),
-            static_cast<long long>(duration_cast<milliseconds>(steady_clock::now() - storageStopped).count()));
+            static_cast<long long>(duration_cast<milliseconds>(vtablesRemoved - start).count()),
+            static_cast<long long>(duration_cast<milliseconds>(hooksStopped - vtablesRemoved).count()),
+            static_cast<long long>(duration_cast<milliseconds>(steady_clock::now() - hooksStopped).count()));
     }
     return removed;
 }
@@ -213,6 +227,7 @@ static void DoInit()
     {
         std::string disablePath = XdgConfigHome() + "/CloudRedirect/disable";
         if (access(disablePath.c_str(), F_OK) == 0) {
+            g_disabledByKillSwitch = true;
             DebugLog("[CR] DoInit: kill-switch active (CloudRedirect/disable exists), aborting\n");
             Log::Warn("Kill-switch active, skipping all hooks");
             return;
@@ -331,14 +346,39 @@ static void DoInit()
 
 
 
-static thread_local sigjmp_buf g_crashJmpBuf;
-static thread_local volatile sig_atomic_t g_inScan = 0;
+// Only DeferredInitThread scans steamclient. Identify it by kernel TID rather
+// than thread_local so a signal on another Steam thread never invokes dynamic
+// TLS (__tls_get_addr) inside a signal handler.
+static sigjmp_buf g_crashJmpBuf;
+static std::atomic<pid_t> g_scanTid{0};
+static struct sigaction g_prevSegv{};
+static struct sigaction g_prevBus{};
 
-static void ScanCrashHandler(int sig)
+static pid_t CurrentTid()
 {
-    if (g_inScan)
+    return static_cast<pid_t>(syscall(SYS_gettid));
+}
+
+static void ScanCrashHandler(int sig, siginfo_t* info, void* ctx)
+{
+    if (g_scanTid.load(std::memory_order_acquire) == CurrentTid())
         siglongjmp(g_crashJmpBuf, 1);
-    // Not our crash -- SA_RESETHAND already restored default, just re-raise
+
+    const struct sigaction& prev = (sig == SIGBUS) ? g_prevBus : g_prevSegv;
+    if ((prev.sa_flags & SA_SIGINFO) && prev.sa_sigaction) {
+        prev.sa_sigaction(sig, info, ctx);
+        return;
+    }
+    if (prev.sa_handler == SIG_IGN)
+        return;
+    if (prev.sa_handler != SIG_DFL && prev.sa_handler != nullptr) {
+        prev.sa_handler(sig);
+        return;
+    }
+    struct sigaction dfl{};
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    sigaction(sig, &dfl, nullptr);
     raise(sig);
 }
 
@@ -602,6 +642,16 @@ static bool SteamclientMapped()
     return found;
 }
 
+static void RestoreScanHandler(int sig, const struct sigaction& prev)
+{
+    struct sigaction current{};
+    if (sigaction(sig, nullptr, &current) == 0 &&
+        (current.sa_flags & SA_SIGINFO) &&
+        current.sa_sigaction == ScanCrashHandler) {
+        sigaction(sig, &prev, nullptr);
+    }
+}
+
 static void* DeferredInitThread(void*)
 {
     // Poll for steamclient.so -- under LD_PRELOAD we load before Steam has
@@ -610,28 +660,30 @@ static void* DeferredInitThread(void*)
     for (int i = 0; !SteamclientMapped(); ++i) {
         if (g_stopInit.load(std::memory_order_acquire))
             return nullptr;
-        if (i == 100) {
+        // 3s at 100ms, then 27s at 250ms (~30s total) for slow cold boots/updates.
+        if (i == 138) {
             DebugLog("[CR] DeferredInit: launcher process has no steamclient; leaving preload for runtime child\n");
             return nullptr;
         }
-        usleep(100000);
+        usleep(i < 30 ? 100000 : 250000);
     }
     if (g_stopInit.load(std::memory_order_acquire))
         return nullptr;
     DebugLog("[CR] DeferredInit: starting\n");
 
-    // Install crash guard so a bad memory read aborts correctly
-    struct sigaction sa = {}, old_segv = {}, old_bus = {};
-    sa.sa_handler = ScanCrashHandler;
+    // Install crash guard so a bad memory read aborts init without taking Steam down.
+    struct sigaction sa{};
+    sa.sa_sigaction = ScanCrashHandler;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_RESETHAND;  // Reset to default on signal (async-signal-safe)
-    sigaction(SIGSEGV, &sa, &old_segv);
-    sigaction(SIGBUS, &sa, &old_bus);
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, &g_prevSegv);
+    sigaction(SIGBUS, &sa, &g_prevBus);
 
     bool failed = false;
+    g_disabledByKillSwitch = false;
     try {
         if (sigsetjmp(g_crashJmpBuf, 1) == 0) {
-            g_inScan = 1;
+            g_scanTid.store(CurrentTid(), std::memory_order_release);
             DoInit();
         } else {
             DebugLog("[CR] DeferredInit: signal during init\n");
@@ -645,13 +697,15 @@ static void* DeferredInitThread(void*)
         Log::Error("Initialization failed with an unknown exception");
         failed = true;
     }
-    g_inScan = 0;
+    g_scanTid.store(0, std::memory_order_release);
     if (failed)
         g_initialized.store(false, std::memory_order_release);
 
-    // Restore original handlers and install crash dump handler if init succeeded
-    sigaction(SIGSEGV, &old_segv, nullptr);
-    sigaction(SIGBUS, &old_bus, nullptr);
+    RestoreScanHandler(SIGSEGV, g_prevSegv);
+    RestoreScanHandler(SIGBUS, g_prevBus);
+
+    if (g_disabledByKillSwitch)
+        return nullptr;
 
     if (g_initialized.load(std::memory_order_acquire)) {
         InstallCrashDumpHandler();

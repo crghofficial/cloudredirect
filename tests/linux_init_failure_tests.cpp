@@ -22,6 +22,7 @@ static bool stopped = false;
 static bool enabled = false;
 static bool failRemoval = false;
 static bool rollbackIncomplete = false;
+static bool unhookedBeforeDrain = false;
 
 namespace Log {
 void Init() {}
@@ -52,6 +53,7 @@ bool RemoveHooks(VtableInfo& i) {
     if (failRemoval)
         return false;
     if (i.vtable) {
+        unhookedBeforeDrain = !stopped;
         i.vtable[5] = i.origSlot5;
         i.vtable[7] = i.origSlot7;
         i.vtable[8] = i.origSlot8;
@@ -89,6 +91,12 @@ bool InstallGamesPlayedObserver(uintptr_t, size_t) {
 }
 void Enable() {
     enabled = true;
+}
+void Disable() {
+    enabled = false;
+}
+bool StorageInitialized() {
+    return false;
 }
 bool BeginShutdown(bool) {
     stopped = true;
@@ -172,6 +180,8 @@ int main(int argc, char** argv) {
         if (waitpid(-1, nullptr, WNOHANG) != -1 || errno != ECHILD)
             return 10;
         OnUnload();
+        if (!unhookedBeforeDrain)
+            return 11;
     }
     if (stage == RemovalFailure) {
         if (enabled || !g_hookCleanupPending || !rollbackIncomplete ||

@@ -22,7 +22,13 @@ namespace CloudHooks
     // Publish interception only after startup has completed.
     void Enable();
 
-    // Stop interception and drain hooks. Init rollback must not apply queued
-    // playtime writes from the initialization thread.
+    // Stop intercepting new calls immediately (pass through to Steam).
+    void Disable();
+
+    // True once EnsureInitialized() has started storage and the local HTTP server.
+    bool StorageInitialized();
+
+    // Drain in-flight hooks and background threads. Init rollback passes
+    // drainPendingPlaytime=false so queued playtime writes never run on the init thread.
     bool BeginShutdown(bool drainPendingPlaytime = true);
 }

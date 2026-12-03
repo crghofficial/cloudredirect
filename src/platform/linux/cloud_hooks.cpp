@@ -1036,6 +1036,14 @@ void CloudHooks::Enable() {
     g_shuttingDown.store(false, std::memory_order_release);
 }
 
+void CloudHooks::Disable() {
+    g_shuttingDown.store(true, std::memory_order_release);
+}
+
+bool CloudHooks::StorageInitialized() {
+    return g_initialized.load(std::memory_order_acquire);
+}
+
 bool CloudHooks::BeginShutdown(bool drainPendingPlaytime) {
     g_shuttingDown.store(true, std::memory_order_release);
     bool removed = GamesPlayedHook::Remove();

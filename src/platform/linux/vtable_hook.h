@@ -2,10 +2,19 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <vector>
 #include "memory_protection.h"
 
 namespace VtableHook
 {
+    struct MappedRange
+    {
+        uintptr_t start;
+        uintptr_t end;
+        bool executable;
+        bool writable;
+    };
+
     // Resolved vtable state
     struct VtableInfo
     {
@@ -30,6 +39,10 @@ namespace VtableHook
     // Find steamclient.so in memory via /proc/self/maps.
     // Returns base address, sets size. Returns 0 on failure.
     uintptr_t FindSteamclient(size_t& outSize);
+
+    // Return readable mappings clipped to steamclient.so from the last FindSteamclient().
+    bool GetCachedSteamclient(uintptr_t& outBase, size_t& outSize,
+                              std::vector<MappedRange>& outRanges);
 
     // Locate CClientUnifiedServiceTransport vtable via RTTI scan.
     // steamBase/steamSize from FindSteamclient().

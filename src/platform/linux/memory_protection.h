@@ -60,7 +60,8 @@ struct MemoryProtection {
         return ok;
     }
 
-    bool MakeWritable() const {
+    bool MakeWritable(bool* cleanOnFailure = nullptr) const {
+        if (cleanOnFailure) *cleanOnFailure = true;
         const long pageSize = sysconf(_SC_PAGESIZE);
         if (count == 0 || pageSize <= 0) {
             errno = EINVAL;
@@ -69,7 +70,13 @@ struct MemoryProtection {
         for (size_t i = 0; i < count; ++i) {
             if (mprotect(reinterpret_cast<void*>(pages[i]), pageSize, permissions[i] | PROT_WRITE) != 0) {
                 const int error = errno;
-                Restore();
+                // Only roll back pages we already modified (0..i-1).
+                bool restored = true;
+                for (size_t j = 0; j < i; ++j) {
+                    if (mprotect(reinterpret_cast<void*>(pages[j]), pageSize, permissions[j]) != 0)
+                        restored = false;
+                }
+                if (cleanOnFailure) *cleanOnFailure = restored;
                 errno = error;
                 return false;
             }

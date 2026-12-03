@@ -283,7 +283,14 @@ bool Remove() {
     g_shuttingDown.store(true, std::memory_order_release);
 
     if (g_protection.count) {
-        if (!g_protection.MakeWritable()) return false;
+        if (!g_protection.MakeWritable()) {
+            if (errno == ENOMEM && g_protection.AllPagesUnmapped()) {
+                g_protection = {};
+                g_installed.store(false, std::memory_order_release);
+                return true;
+            }
+            return false;
+        }
         memcpy(g_hookPoint, g_savedBytes, g_savedLen);
         __builtin___clear_cache((char*)g_hookPoint, (char*)g_hookPoint + g_savedLen);
         if (!g_protection.Restore()) return false;

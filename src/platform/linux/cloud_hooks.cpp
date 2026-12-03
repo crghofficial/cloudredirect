@@ -191,23 +191,20 @@ static void* ScanForPattern(void* base, size_t size, const uint8_t* pattern, siz
 }
 
 #if defined(__x86_64__)
-// Scan only readable executable mappings. steamclient's PT_LOAD segments can
-// contain unmapped gaps; treating its entire min..max span as a byte array is
-// unsafe. Reject ambiguous matches rather than installing a guessed helper.
-static void* FindUniqueMappedPattern(void* base, size_t size,
-                                    const uint8_t* pattern, size_t patLen,
-                                    size_t tailOffset = 0,
-                                    const uint8_t* tail = nullptr, size_t tailLen = 0) {
-    if (!base || !size || !pattern || !patLen) return nullptr;
+struct ExecSpan {
+    uintptr_t start;
+    uintptr_t end;
+};
+
+static std::vector<ExecSpan> CollectExecutableSpans(void* base, size_t size) {
+    std::vector<ExecSpan> spans;
+    if (!base || !size) return spans;
     uintptr_t lo = reinterpret_cast<uintptr_t>(base);
-    if (size > UINTPTR_MAX - lo || tailLen > SIZE_MAX - tailOffset) return nullptr;
+    if (size > UINTPTR_MAX - lo) return spans;
     uintptr_t hi = lo + size;
-    size_t required = std::max(patLen, tailOffset + tailLen);
     FILE* maps = fopen("/proc/self/maps", "r");
-    if (!maps) return nullptr;
+    if (!maps) return spans;
     char line[1024];
-    void* found = nullptr;
-    bool ambiguous = false;
     while (fgets(line, sizeof(line), maps)) {
         uintptr_t start = 0, end = 0;
         char perms[5] = {};
@@ -215,19 +212,42 @@ static void* FindUniqueMappedPattern(void* base, size_t size,
             perms[0] != 'r' || perms[2] != 'x') continue;
         start = std::max(start, lo);
         end = std::min(end, hi);
-        if (end <= start || end - start < required) continue;
-        const uint8_t* p = reinterpret_cast<const uint8_t*>(start);
-        const uint8_t* last = reinterpret_cast<const uint8_t*>(end - required);
+        if (end > start) spans.push_back({start, end});
+    }
+    fclose(maps);
+    return spans;
+}
+
+static void* FindUniqueInSpans(const std::vector<ExecSpan>& spans,
+                               const uint8_t* pattern, size_t patLen,
+                               size_t tailOffset = 0,
+                               const uint8_t* tail = nullptr, size_t tailLen = 0) {
+    if (!pattern || !patLen || tailLen > SIZE_MAX - tailOffset) return nullptr;
+    size_t required = std::max(patLen, tailOffset + tailLen);
+    void* found = nullptr;
+    for (const auto& span : spans) {
+        if (span.end - span.start < required) continue;
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(span.start);
+        const uint8_t* last = reinterpret_cast<const uint8_t*>(span.end - required);
         for (; p <= last; ++p) {
             if (memcmp(p, pattern, patLen) ||
                 (tailLen && memcmp(p + tailOffset, tail, tailLen))) continue;
-            if (found) { ambiguous = true; break; }
+            if (found) return nullptr;
             found = const_cast<uint8_t*>(p);
         }
-        if (ambiguous) break;
     }
-    fclose(maps);
-    return ambiguous ? nullptr : found;
+    return found;
+}
+
+// Scan only readable executable mappings. steamclient's PT_LOAD segments can
+// contain unmapped gaps; treating its entire min..max span as a byte array is
+// unsafe. Reject ambiguous matches rather than installing a guessed helper.
+static void* FindUniqueMappedPattern(void* base, size_t size,
+                                    const uint8_t* pattern, size_t patLen,
+                                    size_t tailOffset = 0,
+                                    const uint8_t* tail = nullptr, size_t tailLen = 0) {
+    return FindUniqueInSpans(CollectExecutableSpans(base, size),
+                             pattern, patLen, tailOffset, tail, tailLen);
 }
 #endif
 
@@ -252,13 +272,12 @@ bool CloudHooks::ResolveProtobufHelpers(void* steamclientBase, size_t steamclien
         0x4C,0x89,0xE2,0x4C,0x89,0xEF,0x48,0x89,0xEE,0xB9,0x01,0,0,0,
         0x5D,0x41,0x5C,0x41,0x5D,0xE9
     };
+    auto spans = CollectExecutableSpans(steamclientBase, steamclientSize);
     g_serializeToArray = reinterpret_cast<SerializeToArray_t>(
-        FindUniqueMappedPattern(steamclientBase, steamclientSize,
-                                serializeSig64, sizeof(serializeSig64)));
+        FindUniqueInSpans(spans, serializeSig64, sizeof(serializeSig64)));
     g_parseFromArray64 = reinterpret_cast<ParseFromArray64_t>(
-        FindUniqueMappedPattern(steamclientBase, steamclientSize,
-                                parseSig64, sizeof(parseSig64), 0x2C,
-                                parseTail64, sizeof(parseTail64)));
+        FindUniqueInSpans(spans, parseSig64, sizeof(parseSig64), 0x2C,
+                          parseTail64, sizeof(parseTail64)));
     g_parseFromArray = g_parseFromArray64 ? &ParseFromArray64Adapter : nullptr;
     LOG("[Hook] x86-64 protobuf helpers: serialize=%p parse=%p (unique executable matches)",
         reinterpret_cast<void*>(g_serializeToArray), reinterpret_cast<void*>(g_parseFromArray64));

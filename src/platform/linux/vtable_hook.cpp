@@ -25,6 +25,9 @@ static std::vector<MapRange> g_writableRanges;
 #if defined(__x86_64__)
 static std::vector<MapRange> g_executableRanges;
 #endif
+static uintptr_t g_cachedSteamBase = 0;
+static size_t g_cachedSteamSize = 0;
+static std::vector<VtableHook::MappedRange> g_cachedSteamRanges;
 
 // Used before the Steam mapping inventory has been populated.
 static bool CanReadMemory(const void* addr, size_t len);
@@ -68,6 +71,9 @@ uintptr_t VtableHook::FindSteamclient(size_t& outSize)
 #if defined(__x86_64__)
     g_executableRanges.clear();
 #endif
+    g_cachedSteamBase = 0;
+    g_cachedSteamSize = 0;
+    g_cachedSteamRanges.clear();
     char line[512];
 
     while (fgets(line, sizeof(line), f))
@@ -146,6 +152,14 @@ uintptr_t VtableHook::FindSteamclient(size_t& outSize)
         if (perms[0] == 'r')
         {
             g_readableRanges.push_back({start_addr, end_addr});
+            if (start_addr < labeledMax && end_addr > base) {
+                g_cachedSteamRanges.push_back({
+                    std::max(start_addr, base),
+                    std::min(end_addr, labeledMax),
+                    perms[2] == 'x',
+                    perms[1] == 'w'
+                });
+            }
         }
         if (perms[0] == 'r' && perms[1] == 'w')
         {
@@ -155,11 +169,24 @@ uintptr_t VtableHook::FindSteamclient(size_t& outSize)
     fclose(f);
 
     outSize = labeledMax - base;
+    g_cachedSteamBase = base;
+    g_cachedSteamSize = outSize;
     Log::Info("steamclient.so base=%p end=%p size=0x%zx (%zu readable, %zu writable ranges)",
               (void*)base, (void*)labeledMax, outSize, g_readableRanges.size(), g_writableRanges.size());
     Log::Debug("labeledMin=%p labeledMax=%p scanWindow=[%p, %p]",
                (void*)labeledMin, (void*)labeledMax, (void*)scanLo, (void*)scanHi);
     return base;
+}
+
+bool VtableHook::GetCachedSteamclient(uintptr_t& outBase, size_t& outSize,
+                                      std::vector<MappedRange>& outRanges)
+{
+    if (!g_cachedSteamBase || g_cachedSteamRanges.empty())
+        return false;
+    outBase = g_cachedSteamBase;
+    outSize = g_cachedSteamSize;
+    outRanges = g_cachedSteamRanges;
+    return true;
 }
 
 // /dev/null does not dereference the write buffer, so write() is not a memory
@@ -190,20 +217,18 @@ static bool CanReadMemory(const void* addr, size_t len)
     return true;
 }
 
-// Scan readable ranges within steamclient for a byte sequence.
+// Scan readable ranges clipped to steamclient for a byte sequence.
 static const uint8_t* FindBytes(const void* needle, size_t needleLen,
                                 uintptr_t steamBase, size_t steamSize)
 {
     for (size_t r = 0; r < g_readableRanges.size(); r++)
     {
-        if (g_readableRanges[r].end <= steamBase ||
-            g_readableRanges[r].start >= steamBase + steamSize)
-            continue;
-        size_t rangeSize = g_readableRanges[r].end - g_readableRanges[r].start;
-        if (rangeSize < needleLen) continue;
+        uintptr_t lo = std::max(g_readableRanges[r].start, steamBase);
+        uintptr_t hi = std::min(g_readableRanges[r].end, steamBase + steamSize);
+        if (hi <= lo || hi - lo < needleLen) continue;
 
-        const uint8_t* rStart = reinterpret_cast<const uint8_t*>(g_readableRanges[r].start);
-        const uint8_t* rEnd = reinterpret_cast<const uint8_t*>(g_readableRanges[r].end);
+        const uint8_t* rStart = reinterpret_cast<const uint8_t*>(lo);
+        const uint8_t* rEnd = reinterpret_cast<const uint8_t*>(hi);
         for (const uint8_t* p = rStart; p <= rEnd - needleLen; p++)
         {
             if (memcmp(p, needle, needleLen) == 0)
@@ -225,14 +250,14 @@ static const uintptr_t* FindPointerValue(uintptr_t primary, uintptr_t fallback,
 
         for (size_t r = 0; r < g_readableRanges.size(); r++)
         {
-            if (g_readableRanges[r].end <= steamBase ||
-                g_readableRanges[r].start >= steamBase + steamSize)
-                continue;
+            uintptr_t lo = std::max(g_readableRanges[r].start, steamBase);
+            uintptr_t hi = std::min(g_readableRanges[r].end, steamBase + steamSize);
+            if (hi <= lo || hi - lo < sizeof(uintptr_t)) continue;
 
             const uintptr_t* scanStart = reinterpret_cast<const uintptr_t*>(
-                (g_readableRanges[r].start + sizeof(uintptr_t) - 1) & ~(sizeof(uintptr_t) - 1));
+                (lo + sizeof(uintptr_t) - 1) & ~(sizeof(uintptr_t) - 1));
             const uintptr_t* scanEnd = reinterpret_cast<const uintptr_t*>(
-                g_readableRanges[r].end & ~(sizeof(uintptr_t) - 1));
+                hi & ~(sizeof(uintptr_t) - 1));
 
             for (const uintptr_t* p = scanStart; p < scanEnd; p++)
             {
@@ -410,9 +435,14 @@ bool VtableHook::InstallHooks(void** vtable, VtableInfo& info)
     info.origSlot8 = vtable[8];
     // Record the patch before changing permissions or publishing any hook.
     info.vtable = vtable;
-    if (!info.protection.MakeWritable()) {
+    bool cleanOnFailure = false;
+    if (!info.protection.MakeWritable(&cleanOnFailure)) {
         Log::Error("mprotect RW failed on vtable");
-        RemoveHooks(info);
+        if (cleanOnFailure) {
+            info = {};
+        } else {
+            RemoveHooks(info);
+        }
         return false;
     }
 
@@ -478,19 +508,24 @@ static bool IsLikelyAppCloudEnabledSlot(void** vtable, size_t slotIndex, uintptr
     const uint8_t* p = reinterpret_cast<const uint8_t*>(fn);
 
 #if defined(__x86_64__)
-    // Steam 1792618285, SysV ABI: appId is ESI. This method checks the per-app
-    // override tree at this+0x300 and then UFS external-file policy. Match both
-    // argument handling and that tree access, not a slot number alone.
+    // SysV ABI: appId is ESI. Matches the method entry and the per-app override
+    // tree root check (`movsxd rax, [rbp+disp32]; cmp eax, -1`) without pinning
+    // the exact struct offset in case Valve shifts fields in CUserRemoteStorage.
     static constexpr uint8_t prefix[] = {
         0x85,0xf6,0x41,0x54,0x55,0x48,0x89,0xfd,0x53,0x89,0xf3,0x0f,0x84
     };
-    static constexpr uint8_t tree[] = {0x48,0x63,0x85,0x00,0x03,0x00,0x00,0x83,0xf8,0xff};
-    // SLSsteam may already own a five-byte entry detour. Its untouched
-    // instruction suffix still identifies this method; our saved original
-    // pointer preserves that existing detour for non-namespace apps.
+    // SLSsteam may already own a 5-byte E9 entry detour; untouched suffix still
+    // identifies this method while our saved original preserves its detour.
     const bool entryMatches = memcmp(p, prefix, sizeof(prefix)) == 0 ||
         (p[0] == 0xe9 && memcmp(p + 5, prefix + 5, sizeof(prefix) - 5) == 0);
-    return entryMatches && memcmp(p + 17, tree, sizeof(tree)) == 0;
+    if (!entryMatches)
+        return false;
+    if (p[17] != 0x48 || p[18] != 0x63 || p[19] != 0x85 ||
+        p[24] != 0x83 || p[25] != 0xf8 || p[26] != 0xff)
+        return false;
+    uint32_t treeOffset = 0;
+    memcpy(&treeOffset, p + 20, sizeof(treeOffset));
+    return treeOffset > 0 && treeOffset < 0x4000 && (treeOffset & 3) == 0;
 #endif
 
     // Pattern A (older builds): args passed via esp offsets
@@ -567,25 +602,42 @@ void** VtableHook::FindRemoteStorageVtable(uintptr_t steamBase, size_t steamSize
 
     // Find vtable: [offset_to_top=0, typeinfo_ptr]
     void** vtableFuncs = nullptr;
-    for (size_t r = 0; r < g_readableRanges.size() && !vtableFuncs; r++)
+    bool ambiguous = false;
+    for (size_t r = 0; r < g_readableRanges.size() && !ambiguous; r++)
     {
-        if (g_readableRanges[r].end <= steamBase ||
-            g_readableRanges[r].start >= steamBase + steamSize)
+        uintptr_t lo = std::max(g_readableRanges[r].start, steamBase);
+        uintptr_t hi = std::min(g_readableRanges[r].end, steamBase + steamSize);
+        if (hi <= lo || hi - lo < 2 * sizeof(uintptr_t))
             continue;
 
         const uintptr_t* scanStart = reinterpret_cast<const uintptr_t*>(
-            (g_readableRanges[r].start + sizeof(uintptr_t) - 1) & ~(sizeof(uintptr_t) - 1));
+            (lo + sizeof(uintptr_t) - 1) & ~(sizeof(uintptr_t) - 1));
         const uintptr_t* scanEnd = reinterpret_cast<const uintptr_t*>(
-            g_readableRanges[r].end & ~(sizeof(uintptr_t) - 1));
+            hi & ~(sizeof(uintptr_t) - 1));
 
         for (const uintptr_t* p = scanStart; p + 1 < scanEnd; p++)
         {
             if (*p == 0 && *(p + 1) == typeinfoAddr)
             {
-                vtableFuncs = reinterpret_cast<void**>(const_cast<uintptr_t*>(p + 2));
+                void** candidate = reinterpret_cast<void**>(const_cast<uintptr_t*>(p + 2));
+                if (vtableFuncs) {
+                    ambiguous = true;
+                    break;
+                }
+                vtableFuncs = candidate;
+#if !defined(__x86_64__)
                 break;
+#endif
             }
         }
+#if !defined(__x86_64__)
+        if (vtableFuncs) break;
+#endif
+    }
+    if (ambiguous)
+    {
+        Log::Error("Multiple CUserRemoteStorage vtables found");
+        return nullptr;
     }
 
     if (!vtableFuncs)
@@ -739,9 +791,14 @@ bool VtableHook::InstallCloudEnabledHook(void** vtable, CloudEnabledHookInfo& in
     info.slotIndex = slotIndex;
     info.origSlot = vtable[slotIndex];
     info.vtable = vtable;
-    if (!info.protection.MakeWritable()) {
+    bool cleanOnFailure = false;
+    if (!info.protection.MakeWritable(&cleanOnFailure)) {
         Log::Error("mprotect RW failed on RemoteStorage vtable slot %zu", slotIndex);
-        RemoveCloudEnabledHook(info);
+        if (cleanOnFailure) {
+            info = {};
+        } else {
+            RemoveCloudEnabledHook(info);
+        }
         return false;
     }
 

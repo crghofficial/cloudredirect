@@ -112,6 +112,7 @@ int main(int argc, char** argv) {
     bool installed = VtableHook::InstallHooks(table, info);
     if (!strcmp(argv[1], "failed-install") || !strcmp(argv[1], "failed-seal")) {
         CHECK(!installed);
+        CHECK(!info.vtable);
     } else {
         CHECK(installed);
         CHECK(Protection(area) == PROT_READ);

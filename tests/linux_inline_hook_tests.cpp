@@ -64,7 +64,6 @@ int main() {
     CHECK(GamesPlayedHook::Remove());
     CHECK(RejectsWrite(code));
     CHECK(mprotect(code, page, PROT_READ | PROT_WRITE) == 0);
-#endif
     memset(code, 0x90, page);
     const std::vector<uint8_t> original(code, code + page);
     LivePlaytime::g_writerStart = code;
@@ -75,5 +74,11 @@ int main() {
     CHECK(!memcmp(code, original.data(), original.size()));
     CHECK(LivePlaytime::RemoveUserCapture());
     CHECK(RejectsWrite(code));
+#else
+    CHECK(!GamesPlayedHook::Install(reinterpret_cast<uintptr_t>(code), page));
+    CHECK(GamesPlayedHook::Remove());
+    CHECK(!LivePlaytime::InstallUserCapture());
+    CHECK(LivePlaytime::RemoveUserCapture());
+#endif
     munmap(code, page);
 }

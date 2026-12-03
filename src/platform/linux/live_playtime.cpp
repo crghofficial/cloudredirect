@@ -13,6 +13,18 @@
 
 namespace LivePlaytime {
 
+#if defined(__x86_64__)
+// Live playtime injection targets the 32-bit CUser/CProtoBufMsg ABI.
+// Stub out on x86-64 to match GamesPlayedHook and avoid compiling dead i386 detours.
+bool Resolve(uintptr_t, size_t, ParseFromArrayFn) { return false; }
+bool InstallUserCapture() { return false; }
+bool RemoveUserCapture() { return true; }
+bool Ready() { return false; }
+void Apply(const std::vector<uint8_t>&) {}
+void Queue(const std::vector<uint8_t>&) {}
+void DrainOnNetThread() {}
+#else
+
 // Resolved steamclient.so entry points (file offsets from IDA, base added at
 // runtime; sig-scanned below).
 //   sub_182F530  writer:   (CUser*, Game** games, int count) -> syncTime
@@ -354,7 +366,14 @@ bool InstallUserCapture() {
 bool RemoveUserCapture() {
     if (!g_captureInstalled.load(std::memory_order_acquire)) return true;
     if (g_protection.count) {
-        if (!g_protection.MakeWritable()) return false;
+        if (!g_protection.MakeWritable()) {
+            if (errno == ENOMEM && g_protection.AllPagesUnmapped()) {
+                g_protection = {};
+                g_captureInstalled.store(false, std::memory_order_release);
+                return true;
+            }
+            return false;
+        }
         memcpy(g_hookPoint, g_savedBytes, g_savedLen);
         __builtin___clear_cache((char*)g_hookPoint, (char*)g_hookPoint + g_savedLen);
         if (!g_protection.Restore()) return false;
@@ -440,5 +459,7 @@ void DrainOnNetThread() {
     for (auto& body : batch)
         Apply(body);
 }
+
+#endif // !__x86_64__
 
 } // namespace LivePlaytime

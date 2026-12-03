@@ -398,26 +398,22 @@ static constexpr uint32_t kSectionUfs = 10;
 void Configure(const ResolvedKvAddrs &) {}
 bool Init() {
     std::call_once(g_initOnce, [] {
+        uintptr_t base = 0;
         size_t size = 0;
-        uintptr_t base = VtableHook::FindSteamclient(size);
-        if (!base)
-            return;
+        std::vector<VtableHook::MappedRange> cached;
+        if (!VtableHook::GetCachedSteamclient(base, size, cached)) {
+            base = VtableHook::FindSteamclient(size);
+            if (!base || !VtableHook::GetCachedSteamclient(base, size, cached))
+                return;
+        }
         std::vector<LinuxKv64::Range> ranges;
-        FILE *f = fopen("/proc/self/maps", "r");
-        if (!f)
-            return;
-        char line[1024];
-        while (fgets(line, sizeof(line), f)) {
-            unsigned long lo = 0, hi = 0;
-            char perms[5] = {};
-            if (sscanf(line, "%lx-%lx %4s", &lo, &hi, perms) != 3 || perms[0] != 'r')
-                continue;
+        ranges.reserve(cached.size());
+        for (const auto& entry : cached) {
             LinuxKv64::Range range;
-            if (LinuxKv64::ClipRange(lo, hi, base, base + size, perms[2] == 'x', perms[1] == 'w',
-                                     range))
+            if (LinuxKv64::ClipRange(entry.start, entry.end, base, base + size,
+                                     entry.executable, entry.writable, range))
                 ranges.push_back(range);
         }
-        fclose(f);
         LinuxKv64::Addresses a;
         if (!LinuxKv64::Resolve(ranges, a)) {
             LOG("[KvInjector] Linux x86_64 resolver failed validation; no KV writes enabled");

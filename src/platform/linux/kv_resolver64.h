@@ -103,33 +103,40 @@ inline bool Resolve(const std::vector<Range> &ranges, Addresses &out) {
         return false;
     a.engineGlobal = Rel32(engine, 3, 7);
     std::memcpy(&a.cacheOffset, reinterpret_cast<const void *>(engine + 13), 4);
-    if (a.cacheOffset != 0x13d8 || !Contains(ranges, a.engineGlobal, sizeof(void *), false, true) ||
-        Rel32(engine + 49, 1, 5) != a.readConfig)
+    if (a.cacheOffset == 0 || a.cacheOffset > 0x100000 ||
+        !Contains(ranges, a.engineGlobal, sizeof(void *), false, true))
         return false;
     uintptr_t quotaName = Rel32(engine + 35, 3, 7);
     if (!Contains(ranges, quotaName, 6) ||
         std::memcmp(reinterpret_cast<void *>(quotaName), "quota", 6))
         return false;
-    // ReadConfigU64's first direct call is GetSection. The key reader's first
-    // subsequent call reaches the read-only FindKey wrapper, which tail-jumps
-    // into the same 4-argument FindKey used for mutations.
-    if (!Contains(ranges, a.readConfig, 0x99, true) ||
-        *reinterpret_cast<uint8_t *>(a.readConfig + 0x70) != 0xe8 ||
-        *reinterpret_cast<uint8_t *>(a.readConfig + 0x80) != 0xe8)
-        return false;
-    a.getSection = Rel32(a.readConfig + 0x70, 1, 5);
-    if (!Contains(ranges, a.getSection, 30, true))
+    // Scan ReadConfigU64 for its direct calls to GetSection and the read-only
+    // FindKey wrapper (which tail-jumps into the 4-argument FindKey above).
+    constexpr size_t kCallWindowStart = 0x40;
+    constexpr size_t kCallWindowEnd = 0xB0;
+    if (!Contains(ranges, a.readConfig, kCallWindowEnd + 5, true))
         return false;
     const uint8_t sectionPrefix[] = {0x83, 0xfe, 0x07, 0x7f, 0x2b, 0x83, 0xfe, 0x01};
-    if (std::memcmp(reinterpret_cast<void *>(a.getSection), sectionPrefix, sizeof(sectionPrefix)))
-        return false;
-    uintptr_t findWrapper = Rel32(a.readConfig + 0x80, 1, 5);
-    if (!Contains(ranges, findWrapper, 9, true))
-        return false;
     const uint8_t wrapperPrefix[] = {0x31, 0xc9, 0x31, 0xd2, 0xe9};
-    if (std::memcmp(reinterpret_cast<void *>(findWrapper), wrapperPrefix, sizeof(wrapperPrefix)) ||
-        Rel32(findWrapper + 4, 1, 5) != a.findKey)
+    uintptr_t foundSection = 0;
+    bool foundWrapper = false;
+    const auto* code = reinterpret_cast<const uint8_t*>(a.readConfig);
+    for (size_t off = kCallWindowStart; off < kCallWindowEnd; ++off) {
+        if (code[off] != 0xe8)
+            continue;
+        uintptr_t target = Rel32(a.readConfig + off, 1, 5);
+        if (!foundSection && Contains(ranges, target, 30, true) &&
+            std::memcmp(reinterpret_cast<void*>(target), sectionPrefix, sizeof(sectionPrefix)) == 0) {
+            foundSection = target;
+        } else if (!foundWrapper && Contains(ranges, target, 9, true) &&
+                   std::memcmp(reinterpret_cast<void*>(target), wrapperPrefix, sizeof(wrapperPrefix)) == 0 &&
+                   Rel32(target + 4, 1, 5) == a.findKey) {
+            foundWrapper = true;
+        }
+    }
+    if (!foundSection || !foundWrapper)
         return false;
+    a.getSection = foundSection;
     out = a;
     return true;
 }

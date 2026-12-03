@@ -195,5 +195,29 @@ int main(int argc, char **argv)
     CHECK(QFile::remove(installedCli) && QDir().mkdir(installedCli));
     CHECK(!deployer.update());
     CHECK(readFile(installed) == library && QFileInfo(installedCli).isDir());
+    CHECK(QDir().rmdir(installedCli));
+    CHECK(deployer.update());
+
+    // A failed library replacement must leave the previous CLI intact.
+    QByteArray updatedCli = command;
+    updatedCli[32] = 'N';
+    CHECK(writeFile(cli, updatedCli));
+    CHECK(QFile::remove(installed) && QDir().mkdir(installed));
+    CHECK(!deployer.update());
+    CHECK(readFile(installedCli) == command);
+    CHECK(QDir().rmdir(installed));
+    CHECK(deployer.update());
+    CHECK(readFile(installedCli) == updatedCli && readFile(installed) == library);
+
+    // A folder the user cannot empty must not be reported as purged.
+    const QString locked = crConfigDir() + "/locked";
+    CHECK(QDir().mkpath(locked) && writeFile(locked + "/config.json", "{}"));
+    CHECK(QFile::setPermissions(locked, QFileDevice::ReadOwner | QFileDevice::ExeOwner));
+    const bool purged = deployer.purgeAll();
+    CHECK(QFile::setPermissions(locked, QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                                QFileDevice::ExeOwner));
+    CHECK(!purged && QFile::exists(locked + "/config.json"));
+    CHECK(deployer.purgeAll());
+    CHECK(!QFile::exists(crConfigDir()) && !QFile::exists(crDataDir()));
     return 0;
 }

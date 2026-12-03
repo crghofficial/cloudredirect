@@ -12,10 +12,10 @@
 #include <QCryptographicHash>
 #include <unistd.h>
 
-static bool copyNativeBinary(const QString& source, const QString& destination)
+static bool stageNativeBinary(const QString& source, QSaveFile& output,
+                              QFileDevice::Permissions permissions)
 {
     QFile input(source);
-    QSaveFile output(destination);
     if (!input.open(QIODevice::ReadOnly) || !output.open(QIODevice::WriteOnly))
         return false;
     while (!input.atEnd()) {
@@ -23,9 +23,7 @@ static bool copyNativeBinary(const QString& source, const QString& destination)
         if (chunk.isEmpty() || output.write(chunk) != chunk.size())
             return false;
     }
-    const auto permissions = QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner |
-        QFileDevice::ReadGroup | QFileDevice::ExeGroup | QFileDevice::ReadOther | QFileDevice::ExeOther;
-    return input.error() == QFileDevice::NoError && output.setPermissions(permissions) && output.commit();
+    return input.error() == QFileDevice::NoError && output.setPermissions(permissions);
 }
 
 static QString getSoVersion(const QString &path)
@@ -107,17 +105,15 @@ void Deployer::checkPrerequisites()
             while (!in.atEnd()) {
                 QString line = in.readLine();
                 QString trimmed = line.trimmed();
-                if (trimmed.startsWith("DisableCloud")) {
-                    int colonIdx = trimmed.indexOf(':');
-                    if (colonIdx >= 0) {
-                        QString value = trimmed.mid(colonIdx + 1).trimmed();
-                        int commentIdx = value.indexOf('#');
-                        if (commentIdx >= 0) value = value.left(commentIdx).trimmed();
-                        if (value.compare("no", Qt::CaseInsensitive) == 0 ||
-                            value.compare("false", Qt::CaseInsensitive) == 0 ||
-                            value == "0") {
-                            m_slsCloudBlocked = false;
-                        }
+                const auto colonIdx = trimmed.indexOf(':');
+                if (colonIdx >= 0 && trimmed.left(colonIdx).trimmed() == "DisableCloud") {
+                    QString value = trimmed.mid(colonIdx + 1).trimmed();
+                    const auto commentIdx = value.indexOf('#');
+                    if (commentIdx >= 0) value = value.left(commentIdx).trimmed();
+                    if (value.compare("no", Qt::CaseInsensitive) == 0 ||
+                        value.compare("false", Qt::CaseInsensitive) == 0 ||
+                        value == "0") {
+                        m_slsCloudBlocked = false;
                     }
                     break;
                 }
@@ -156,6 +152,7 @@ void Deployer::checkPrerequisites()
         m_cliSourcePath = xdgDataHome() + "/cloud_redirect/cloud_redirect_cli";
 
     m_alreadyDeployed = NativeBinary::compatible(m_soDeployPath, slsDir + "/SLSsteam.so");
+    m_installedFiles = QFile::exists(m_soDeployPath) || QFile::exists(m_cliDeployPath);
 
     m_headcrabInstalled = false;
     m_launcherPath.clear();
@@ -213,20 +210,20 @@ void Deployer::checkPrerequisites()
 
     if (!m_slssteamInstalled) {
         m_statusMessage = "SLSsteam is not installed. Please install SLSsteam first.";
-    } else if (!m_headcrabInstalled) {
-        m_statusMessage = "h3adcr-b not installed. Did you run h3adcr-b first?";
     } else if (QFile::exists(m_soDeployPath) && !m_alreadyDeployed) {
         m_statusMessage = "The deployed library does not match the installed SLSsteam architecture.";
     } else if (cliNeedsRepair) {
         m_statusMessage = "The installed CLI is missing or incompatible. Reinstall the matching CLI from the bundle.";
     } else if (m_updateAvailable) {
-        m_statusMessage = "Update available. A newer version is bundled with this app.";
+        m_statusMessage = "The bundled build differs from the installed build.";
     } else if (m_launcherRepairAvailable) {
         m_statusMessage = "Files installed. Use Repair Steam Launcher to configure automatic loading.";
     } else if (m_alreadyDeployed && m_launcherConfigured) {
         m_statusMessage = "Steam launcher configured. Restart Steam to load CloudRedirect.";
     } else if (m_alreadyDeployed) {
         m_statusMessage = "Files installed. Automatic loading could not be verified for this Steam launcher.";
+    } else if (!m_headcrabInstalled) {
+        m_statusMessage = "No compatible Headcrab Steam launcher found. Check how Steam is started.";
     } else if (m_soSourcePath.isEmpty()) {
         m_statusMessage = "cloud_redirect.so not found. Installation may be corrupted.";
     } else {
@@ -250,13 +247,30 @@ bool Deployer::installBundledFiles()
         return false;
     }
 
-    if (!QDir().mkpath(crDataDir()) || !copyNativeBinary(m_cliSourcePath, m_cliDeployPath) ||
-        !copyNativeBinary(m_soSourcePath, m_soDeployPath)) {
+    const auto permissions = QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner |
+        QFileDevice::ReadGroup | QFileDevice::ExeGroup | QFileDevice::ReadOther | QFileDevice::ExeOther;
+    QSaveFile cli(m_cliDeployPath), library(m_soDeployPath), previousCli(m_cliDeployPath);
+    const QFileInfo oldCli(m_cliDeployPath);
+    const bool hadCli = oldCli.exists();
+    if (!QDir().mkpath(crDataDir()) ||
+        !stageNativeBinary(m_cliSourcePath, cli, permissions) ||
+        !stageNativeBinary(m_soSourcePath, library, permissions) ||
+        (hadCli && !stageNativeBinary(m_cliDeployPath, previousCli, oldCli.permissions())) ||
+        !cli.commit()) {
         m_statusMessage = "Failed to install the native files. Retry after checking directory permissions.";
+        return false;
+    }
+    if (!library.commit()) {
+        const bool restored = hadCli ? previousCli.commit() : QFile::remove(m_cliDeployPath);
+        checkPrerequisites();
+        m_statusMessage = restored
+            ? "Could not replace the library. The previous CLI was restored."
+            : "The library and CLI update is incomplete. Check directory permissions and retry.";
         return false;
     }
 
     m_alreadyDeployed = true;
+    m_installedFiles = true;
     m_updateAvailable = false;
     m_deployedVersion = m_bundledVersion;
     return true;
@@ -353,6 +367,7 @@ bool Deployer::undeploy()
     m_launcherConfigured = false;
     m_launcherRepairAvailable = false;
     m_alreadyDeployed = false;
+    m_installedFiles = false;
     m_updateAvailable = false;
     m_deployedVersion.clear();
     m_statusMessage = "CloudRedirect removed. Restart Steam to deactivate.";
@@ -368,18 +383,16 @@ bool Deployer::purgeAll()
 
     QString configDir = crConfigDir();
     QDir configQDir(configDir);
-    if (configQDir.exists()) {
-        configQDir.removeRecursively();
-    }
+    const bool configRemoved = !configQDir.exists() || configQDir.removeRecursively();
 
     QString dataDir = crDataDir();
     QDir dataQDir(dataDir);
-    if (dataQDir.exists()) {
-        dataQDir.removeRecursively();
-    }
+    const bool dataRemoved = !dataQDir.exists() || dataQDir.removeRecursively();
 
-    m_statusMessage = "All CloudRedirect data has been removed.";
+    const bool removed = configRemoved && dataRemoved;
+    m_statusMessage = removed ? "All local CloudRedirect data has been removed."
+        : "Some local CloudRedirect files could not be removed. Check permissions and retry.";
     emit statusMessageChanged();
     emit checkCompleted();
-    return true;
+    return removed;
 }

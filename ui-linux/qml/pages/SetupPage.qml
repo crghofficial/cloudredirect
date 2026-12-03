@@ -54,11 +54,11 @@ Page {
                 spacing: 2
                 Layout.leftMargin: 12
 
-                Label { text: "• CloudRedirect from Steam (LD_PRELOAD)"; opacity: 0.8; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                Label { text: "• Managed CloudRedirect launcher block, if present"; opacity: 0.8; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                 Label { text: "• cloud_redirect.so and CLI binary"; opacity: 0.8; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                 Label { text: "• All configuration and settings"; opacity: 0.8; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                 Label { text: "• OAuth tokens (Google Drive / OneDrive)"; opacity: 0.8; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-                Label { text: "• All cached saves and cloud data"; opacity: 0.8; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                Label { text: "• Local cached saves, including pending uploads"; opacity: 0.8; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                 Label { text: "• Logs and backups"; opacity: 0.8; wrapMode: Text.WordWrap; Layout.fillWidth: true }
             }
 
@@ -227,7 +227,7 @@ Page {
 
                 Button {
                     text: "Remove"
-                    enabled: deployer && deployer.alreadyDeployed
+                    enabled: deployer && deployer.installedFiles
                     onClicked: { if (deployer) deployer.undeploy() }
                 }
 

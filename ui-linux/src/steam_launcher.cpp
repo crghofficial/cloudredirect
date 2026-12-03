@@ -70,7 +70,10 @@ Launcher readLauncher(const QString &path, const QString &library)
         QByteArray legacy;
         if (launcher.current.mid(content).startsWith(originalPrefix)) {
             const qsizetype start = content + originalPrefix.size();
-            legacy = launcher.current.mid(start, launcher.current.indexOf('\n', start) - start);
+            const qsizetype lineEnd = launcher.current.indexOf('\n', start);
+            if (lineEnd < 0 || lineEnd > end)
+                return launcher;
+            legacy = launcher.current.mid(start, lineEnd - start);
         }
         const qsizetype size = end + endMarker.size() - begin;
         if (launcher.current.mid(begin, size) != preloadBlock(library, legacy))
@@ -137,12 +140,16 @@ bool replaceLauncher(const Launcher &launcher, const QByteArray &contents)
     QTemporaryFile replacement(launcher.path + ".cloudredirect-XXXXXX");
     if (!file.open(QIODevice::ReadOnly) || !replacement.open() ||
         replacement.write(contents) != contents.size() || !replacement.flush() ||
+        ::fsync(replacement.handle()) != 0 ||
         !replacement.setPermissions(file.permissions()) ||
         file.readAll() != launcher.current)
         return false;
     replacement.close();
-    return ::rename(QFile::encodeName(replacement.fileName()).constData(),
-                    QFile::encodeName(launcher.path).constData()) == 0;
+    if (::rename(QFile::encodeName(replacement.fileName()).constData(),
+                 QFile::encodeName(launcher.path).constData()) != 0)
+        return false;
+    replacement.setAutoRemove(false);
+    return true;
 }
 }
 

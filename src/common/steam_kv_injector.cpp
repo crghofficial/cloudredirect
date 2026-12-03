@@ -374,28 +374,31 @@ bool InjectSaveFiles(uint32_t appId, const std::vector<SaveFileRule>& rules) {
 #else // Linux
 #if defined(__x86_64__)
 
-using ReadConfigU64Fn = uint64_t (*)(void *, uint32_t, uint32_t, const char *, uint64_t);
-using GetSectionFn = void *(*)(void *, uint32_t);
-using KvFindKeyFn = void *(*)(void *, const char *, uint8_t, void *);
-using KvSetUint64Fn = void (*)(void *, uint64_t);
-using KvSetInt32Fn = void (*)(void *, int32_t);
-using KvSetStringFn = void (*)(void *, const char *);
+using ReadConfigU64Fn = uint64_t(*)(void*, uint32_t, uint32_t, const char*, uint64_t);
+using GetSectionFn    = void*(*)(void*, uint32_t);
+using KvFindKeyFn     = void*(*)(void*, const char*, uint8_t, void*);
+using KvSetUint64Fn   = void (*)(void*, uint64_t);
+using KvSetInt32Fn    = void (*)(void*, int32_t);
+using KvSetStringFn   = void (*)(void*, const char*);
+
 struct Resolved {
-    void **globalEnginePtr = nullptr;
-    ReadConfigU64Fn readConfigU64 = nullptr;
-    GetSectionFn getSection = nullptr;
-    KvFindKeyFn kvFindKey = nullptr;
-    KvSetUint64Fn kvSetUint64 = nullptr;
-    KvSetInt32Fn kvSetInt32 = nullptr;
-    KvSetStringFn kvSetString = nullptr;
-    uint32_t cacheOffset = 0;
+    void**          globalEnginePtr = nullptr;
+    ReadConfigU64Fn readConfigU64   = nullptr;
+    GetSectionFn    getSection      = nullptr;
+    KvFindKeyFn     kvFindKey       = nullptr;
+    KvSetUint64Fn   kvSetUint64     = nullptr;
+    KvSetInt32Fn    kvSetInt32      = nullptr;
+    KvSetStringFn   kvSetString     = nullptr;
+    uint32_t        cacheOffset     = 0;
 };
+
 static Resolved g_r;
 static std::atomic<bool> g_ready{false};
 static std::once_flag g_initOnce;
 static constexpr uint32_t kSectionUfs = 10;
 
-void Configure(const ResolvedKvAddrs &) {}
+void Configure(const ResolvedKvAddrs&) {}
+
 bool Init() {
     std::call_once(g_initOnce, [] {
         uintptr_t base = 0;
@@ -406,6 +409,7 @@ bool Init() {
             if (!base || !VtableHook::GetCachedSteamclient(base, size, cached))
                 return;
         }
+
         std::vector<LinuxKv64::Range> ranges;
         ranges.reserve(cached.size());
         for (const auto& entry : cached) {
@@ -414,30 +418,40 @@ bool Init() {
                                      entry.executable, entry.writable, range))
                 ranges.push_back(range);
         }
-        LinuxKv64::Addresses a;
-        if (!LinuxKv64::Resolve(ranges, a)) {
+
+        LinuxKv64::Addresses addrs;
+        if (!LinuxKv64::Resolve(ranges, addrs)) {
             LOG("[KvInjector] Linux x86_64 resolver failed validation; no KV writes enabled");
             return;
         }
-        g_r.globalEnginePtr = reinterpret_cast<void **>(a.engineGlobal);
-        g_r.cacheOffset = a.cacheOffset;
-        g_r.readConfigU64 = reinterpret_cast<ReadConfigU64Fn>(a.readConfig);
-        g_r.getSection = reinterpret_cast<GetSectionFn>(a.getSection);
-        g_r.kvFindKey = reinterpret_cast<KvFindKeyFn>(a.findKey);
-        g_r.kvSetUint64 = reinterpret_cast<KvSetUint64Fn>(a.setU64);
-        g_r.kvSetInt32 = reinterpret_cast<KvSetInt32Fn>(a.setInt);
-        g_r.kvSetString = reinterpret_cast<KvSetStringFn>(a.setString);
+
+        g_r.globalEnginePtr = reinterpret_cast<void**>(addrs.engineGlobal);
+        g_r.cacheOffset     = addrs.cacheOffset;
+        g_r.readConfigU64   = reinterpret_cast<ReadConfigU64Fn>(addrs.readConfig);
+        g_r.getSection      = reinterpret_cast<GetSectionFn>(addrs.getSection);
+        g_r.kvFindKey       = reinterpret_cast<KvFindKeyFn>(addrs.findKey);
+        g_r.kvSetUint64     = reinterpret_cast<KvSetUint64Fn>(addrs.setU64);
+        g_r.kvSetInt32      = reinterpret_cast<KvSetInt32Fn>(addrs.setInt);
+        g_r.kvSetString     = reinterpret_cast<KvSetStringFn>(addrs.setString);
         g_ready.store(true, std::memory_order_release);
+
         LOG("[KvInjector] Linux x86_64 resolved: engine=%p cache=0x%x read=%p section=%p find=%p "
             "setters=%p/%p/%p",
-            g_r.globalEnginePtr, g_r.cacheOffset, (void *)a.readConfig, (void *)a.getSection,
-            (void *)a.findKey, (void *)a.setU64, (void *)a.setInt, (void *)a.setString);
+            g_r.globalEnginePtr, g_r.cacheOffset,
+            reinterpret_cast<void*>(addrs.readConfig),
+            reinterpret_cast<void*>(addrs.getSection),
+            reinterpret_cast<void*>(addrs.findKey),
+            reinterpret_cast<void*>(addrs.setU64),
+            reinterpret_cast<void*>(addrs.setInt),
+            reinterpret_cast<void*>(addrs.setString));
     });
     return g_ready.load(std::memory_order_acquire);
 }
+
 bool IsReady() {
     return g_ready.load(std::memory_order_acquire);
 }
+
 static void* GetCachePtr() {
     uintptr_t engine = 0;
     if (!g_r.globalEnginePtr ||

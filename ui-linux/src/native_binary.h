@@ -6,7 +6,8 @@
 namespace NativeBinary {
 
 // Return the x86 word size only for a complete, little-endian ELF header.
-inline int architecture(const QString& path) {
+inline int architecture(const QString &path)
+{
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly))
         return 0;
@@ -23,7 +24,8 @@ inline int architecture(const QString& path) {
     return 0;
 }
 
-inline bool compatible(const QString& binary, const QString& target) {
+inline bool compatible(const QString &binary, const QString &target)
+{
     const int targetArchitecture = architecture(target);
     return targetArchitecture != 0 && architecture(binary) == targetArchitecture;
 }

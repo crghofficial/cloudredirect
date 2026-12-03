@@ -12,7 +12,7 @@
 #include <QCryptographicHash>
 #include <unistd.h>
 
-static bool stageNativeBinary(const QString& source, QSaveFile& output,
+static bool stageNativeBinary(const QString &source, QSaveFile &output,
                               QFileDevice::Permissions permissions)
 {
     QFile input(source);

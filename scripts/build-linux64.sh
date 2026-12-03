@@ -16,33 +16,44 @@ import urllib.request
 
 root = Path('build-deps').resolve()
 sysroot = root / 'sysroot'
-for package in json.loads(Path('scripts/linux64-packages.json').read_text()):
-    archive = root / 'downloads' / Path(package['Filename']).name
-    if not archive.exists():
-        base_url = package.get('BaseURL', 'https://deb.debian.org/debian/')
-        urllib.request.urlretrieve(base_url + package['Filename'], archive)
-    if hashlib.sha256(archive.read_bytes()).hexdigest() != package['SHA256']:
-        raise SystemExit(f'Checksum mismatch: {archive}')
-    unpack = subprocess.Popen(['ar', 'p', str(archive), 'data.tar.xz'], stdout=subprocess.PIPE)
-    subprocess.run(['tar', '-xJf', '-', '-C', str(sysroot)], stdin=unpack.stdout, check=True)
-    unpack.stdout.close()
-    if unpack.wait():
-        raise SystemExit(f'Failed to extract {archive}')
+packages_file = Path('scripts/linux64-packages.json')
+sysroot_stamp = sysroot / '.sysroot.stamp'
+expected_stamp = hashlib.sha256(packages_file.read_bytes()).hexdigest()
 
-# Resolve absolute loader links inside the extracted sysroot.
-for path in sysroot.rglob('*'):
-    if path.is_symlink() and os.readlink(path).startswith('/'):
-        target = str(sysroot) + os.readlink(path)
-        path.unlink()
-        path.symlink_to(os.path.relpath(target, path.parent))
+if not (sysroot_stamp.exists() and (sysroot / 'usr').is_dir() and
+        sysroot_stamp.read_text().strip() == expected_stamp):
+    for package in json.loads(packages_file.read_text()):
+        archive = root / 'downloads' / Path(package['Filename']).name
+        if not archive.exists():
+            base_url = package.get('BaseURL', 'https://deb.debian.org/debian/')
+            urllib.request.urlretrieve(base_url + package['Filename'], archive)
+        if hashlib.sha256(archive.read_bytes()).hexdigest() != package['SHA256']:
+            raise SystemExit(f'Checksum mismatch: {archive}')
+        unpack = subprocess.Popen(['ar', 'p', str(archive), 'data.tar.xz'], stdout=subprocess.PIPE)
+        subprocess.run(['tar', '-xJf', '-', '-C', str(sysroot)], stdin=unpack.stdout, check=True)
+        unpack.stdout.close()
+        if unpack.wait():
+            raise SystemExit(f'Failed to extract {archive}')
+
+    # Resolve absolute loader links inside the extracted sysroot.
+    for path in sysroot.rglob('*'):
+        if path.is_symlink() and os.readlink(path).startswith('/'):
+            target = str(sysroot) + os.readlink(path)
+            path.unlink()
+            path.symlink_to(os.path.relpath(target, path.parent))
+    sysroot_stamp.write_text(expected_stamp + '\n')
 
 sources = [
     ('https://www.openssl.org/source/openssl-3.5.4.tar.gz', 'openssl.tar.gz',
-     '967311f84955316969bdb1d8d4b983718ef42338639c621ec4c34fddef355e99'),
+     '967311f84955316969bdb1d8d4b983718ef42338639c621ec4c34fddef355e99',
+     root / 'static/lib/libcrypto.a'),
     ('https://curl.se/download/curl-8.23.0.tar.xz', 'curl.tar.xz',
-     '8dadd7d2536a314f982ad05a651b713f426bf7d02cc2c76cffb9796f2218e6c5'),
+     '8dadd7d2536a314f982ad05a651b713f426bf7d02cc2c76cffb9796f2218e6c5',
+     root / 'static/lib/libcurl.a'),
 ]
-for url, filename, digest in sources:
+for url, filename, digest, built_lib in sources:
+    if built_lib.exists():
+        continue
     archive = root / 'downloads' / filename
     if not archive.exists():
         urllib.request.urlretrieve(url, archive)
@@ -82,7 +93,7 @@ if [[ ! -f "$cr_deps/static/lib/libcurl.a" ]]; then
 fi
 cmake -S . -B build-steamrt64 -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$cr_root/cmake/linux64-steamrt.cmake" \
-    -DCMAKE_BUILD_TYPE=RelWithDebInfo -DLINUX_32BIT=OFF \
+    -DCMAKE_BUILD_TYPE="${CR_BUILD_TYPE:-Release}" -DLINUX_32BIT=OFF \
     -DCR_DEPS_PREFIX="$cr_deps/static"
 cmake --build build-steamrt64 -j"$cr_jobs"
 ctest --test-dir build-steamrt64 --output-on-failure

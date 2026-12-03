@@ -572,11 +572,16 @@ endif()
 # Hook lifecycle and AutoCloud library selection run in both client architectures.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (NOT LINUX_32BIT OR CMAKE_SIZEOF_VOID_P EQUAL 4))
     add_executable(linux_stats_seed_shutdown_tests tests/linux_stats_seed_shutdown_tests.cpp
-        $<TARGET_OBJECTS:cloud_redirect>)
-    target_include_directories(linux_stats_seed_shutdown_tests PRIVATE src/common)
+        src/common/stats_store.cpp
+        src/common/json.cpp
+        src/common/vdf.cpp
+        src/common/metadata_sync.cpp
+        src/platform/linux/file_util.cpp
+        src/platform/linux/platform_linux.cpp
+        src/platform/linux/log.cpp)
+    target_include_directories(linux_stats_seed_shutdown_tests PRIVATE src/common src/platform/linux)
     target_compile_definitions(linux_stats_seed_shutdown_tests PRIVATE _GLIBCXX_USE_CXX11_ABI=0)
-    target_link_libraries(linux_stats_seed_shutdown_tests PRIVATE
-        $<TARGET_PROPERTY:cloud_redirect,LINK_LIBRARIES>)
+    target_link_libraries(linux_stats_seed_shutdown_tests PRIVATE pthread)
     add_test(NAME linux_stats_seed_shutdown_tests COMMAND linux_stats_seed_shutdown_tests)
     set_tests_properties(linux_stats_seed_shutdown_tests PROPERTIES TIMEOUT 3)
 
@@ -617,7 +622,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (NOT LINUX_32BIT OR CMAKE_SIZEOF_VOID_
         src/common/autocloud_scan.cpp src/common/vdf.cpp
         src/platform/linux/platform_linux.cpp src/platform/linux/log.cpp)
     target_include_directories(linux_external_library_tests PRIVATE src/common src/platform/linux)
-    target_compile_options(linux_external_library_tests PRIVATE -ffunction-sections -fdata-sections)
+    target_compile_options(linux_external_library_tests PRIVATE -ffunction-sections -fdata-sections -UNDEBUG)
     target_link_options(linux_external_library_tests PRIVATE -Wl,--gc-sections)
     add_test(NAME linux_external_library_tests COMMAND linux_external_library_tests)
 endif()

@@ -303,6 +303,75 @@ static void** FindTransportTable(uintptr_t typeinfo, uintptr_t base, size_t size
 }
 #endif
 
+static const uintptr_t* FindTypeinfoNameField(uintptr_t rttiStrAddr, uintptr_t rttiStrVaddr,
+                                              uintptr_t steamBase, size_t& steamSize,
+                                              const char* label)
+{
+#if defined(__x86_64__)
+    // x86-64 uses RELA relocations: rttiStrVaddr appears as r_addend in
+    // .rela.dyn (which never changes), while .data.rel.ro holds 0 until ld.so
+    // applies relocations. Poll for the relocated rttiStrAddr instead.
+    (void)rttiStrVaddr;
+    const uintptr_t* nameField = FindPointerValue(rttiStrAddr, rttiStrAddr,
+                                                  steamBase, steamSize);
+    if (!nameField)
+    {
+        Log::Info("Relocations pending for .data.rel.ro (%s), waiting...", label);
+        int waitMs = 0;
+        const int maxWaitMs = 30000;
+        while (!nameField && waitMs < maxWaitMs)
+        {
+            usleep(50000);
+            waitMs += 50;
+            size_t refreshedSize = 0;
+            uintptr_t refreshedBase = VtableHook::FindSteamclient(refreshedSize);
+            if (refreshedBase == steamBase && refreshedSize >= steamSize)
+                steamSize = refreshedSize;
+            nameField = FindPointerValue(rttiStrAddr, rttiStrAddr,
+                                         steamBase, steamSize);
+        }
+        if (!nameField)
+        {
+            Log::Error("Relocations did not complete for %s after %dms (expected name_ptr=%p)",
+                       label, waitMs, (void*)rttiStrAddr);
+            return nullptr;
+        }
+        Log::Info("Relocations completed for %s after %dms", label, waitMs);
+    }
+    return nameField;
+#else
+    // i386 uses REL relocations where the addend lives inline in .data.rel.ro.
+    const uintptr_t* nameField = FindPointerValue(rttiStrAddr, rttiStrVaddr,
+                                                  steamBase, steamSize);
+    if (!nameField)
+    {
+        Log::Error("typeinfo for %s not found (rel=0x%zx unrel=0x%zx)",
+                   label, (size_t)rttiStrAddr, (size_t)rttiStrVaddr);
+        return nullptr;
+    }
+    if (*nameField != rttiStrAddr)
+    {
+        Log::Info("Relocations pending for .data.rel.ro (%s), waiting...", label);
+        volatile uintptr_t* nameSlot = const_cast<volatile uintptr_t*>(nameField);
+        int waitMs = 0;
+        const int maxWaitMs = 30000;
+        while (*nameSlot != rttiStrAddr && waitMs < maxWaitMs)
+        {
+            usleep(50000);
+            waitMs += 50;
+        }
+        if (*nameSlot != rttiStrAddr)
+        {
+            Log::Error("Relocations did not complete for %s after %dms (name_ptr=%p, expected %p)",
+                       label, waitMs, (void*)*nameSlot, (void*)rttiStrAddr);
+            return nullptr;
+        }
+        Log::Info("Relocations completed for %s after %dms", label, waitMs);
+    }
+    return nameField;
+#endif
+}
+
 void** VtableHook::FindTransportVtable(uintptr_t steamBase, size_t steamSize)
 {
     const size_t nameLen = strlen(RTTI_NAME);
@@ -318,42 +387,14 @@ void** VtableHook::FindTransportVtable(uintptr_t steamBase, size_t steamSize)
     uintptr_t rttiStrVaddr = rttiStrAddr - steamBase;  // file vaddr (pre-relocation value)
     Log::Debug("RTTI typestring at %p (vaddr 0x%zx)", rttiStr, (size_t)rttiStrVaddr);
 
-    // Find typeinfo: name_ptr is raw vaddr (unrelocated) or absolute (relocated)
-    const uintptr_t* nameField = FindPointerValue(rttiStrAddr, rttiStrVaddr,
-                                                  steamBase, steamSize);
+    const uintptr_t* nameField = FindTypeinfoNameField(
+        rttiStrAddr, rttiStrVaddr, steamBase, steamSize, "CClientUnifiedServiceTransport");
     if (!nameField)
-    {
-        Log::Error("typeinfo for CClientUnifiedServiceTransport not found");
-        Log::Debug("  searched for 0x%zx (relocated) and 0x%zx (unrelocated) across %zu ranges",
-                   (size_t)rttiStrAddr, (size_t)rttiStrVaddr, g_readableRanges.size());
         return nullptr;
-    }
     const uintptr_t* typeinfo = nameField - 1;  // typeinfo starts one slot before name
     uintptr_t typeinfoAddr = reinterpret_cast<uintptr_t>(typeinfo);
-    bool relocated = (*nameField == rttiStrAddr);
-    Log::Debug("typeinfo at %p (vaddr 0x%zx, %s)",
-               typeinfo, typeinfoAddr - steamBase, relocated ? "relocated" : "unrelocated");
-
-    // Poll until .data.rel.ro relocations are applied
-    if (!relocated)
-    {
-        Log::Info("Relocations pending for .data.rel.ro, waiting...");
-        volatile uintptr_t* nameSlot = const_cast<volatile uintptr_t*>(nameField);
-        int waitMs = 0;
-        const int maxWaitMs = 30000;  // 30 seconds max
-        while (*nameSlot != rttiStrAddr && waitMs < maxWaitMs)
-        {
-            usleep(50000);  // 50ms
-            waitMs += 50;
-        }
-        if (*nameSlot != rttiStrAddr)
-        {
-            Log::Error("Relocations did not complete after %dms (name_ptr=%p, expected %p)",
-                       waitMs, (void*)*nameSlot, (void*)rttiStrAddr);
-            return nullptr;
-        }
-        Log::Info("Relocations completed after %dms", waitMs);
-    }
+    Log::Debug("typeinfo at %p (vaddr 0x%zx, relocated)",
+               typeinfo, typeinfoAddr - steamBase);
 
     // Find vtable: scan for [offset_to_top=0, typeinfo_ptr] header
 #if defined(__x86_64__)
@@ -680,39 +721,14 @@ void** VtableHook::FindVtableByRTTIName(const char* mangledName,
     uintptr_t rttiStrVaddr = rttiStrAddr - steamBase;  // file vaddr (pre-relocation)
     Log::Debug("RTTI '%s' at %p (vaddr 0x%zx)", mangledName, rttiStr, (size_t)rttiStrVaddr);
 
-    // 2) typeinfo: name_ptr holds relocated absolute or unrelocated file vaddr.
-    const uintptr_t* nameField = FindPointerValue(rttiStrAddr, rttiStrVaddr,
-                                                  steamBase, steamSize);
+    // 2) typeinfo: wait for .data.rel.ro relocations before resolving vtables.
+    const uintptr_t* nameField = FindTypeinfoNameField(
+        rttiStrAddr, rttiStrVaddr, steamBase, steamSize, mangledName);
     if (!nameField)
-    {
-        Log::Error("typeinfo for '%s' not found (rel=0x%zx unrel=0x%zx)",
-                   mangledName, (size_t)rttiStrAddr, (size_t)rttiStrVaddr);
         return nullptr;
-    }
     const uintptr_t* typeinfo = nameField - 1;  // typeinfo starts one slot before name
     uintptr_t typeinfoAddr = reinterpret_cast<uintptr_t>(typeinfo);
-    bool relocated = (*nameField == rttiStrAddr);
-    Log::Debug("typeinfo for '%s' at %p (%s)", mangledName, typeinfo,
-               relocated ? "relocated" : "unrelocated");
-
-    // 3) Wait for .data.rel.ro relocations if pending (vtable typeinfo ptr is
-    // the runtime absolute typeinfoAddr only once relocated).
-    if (!relocated)
-    {
-        volatile uintptr_t* nameSlot = const_cast<volatile uintptr_t*>(nameField);
-        int waitMs = 0;
-        const int maxWaitMs = 30000;
-        while (*nameSlot != rttiStrAddr && waitMs < maxWaitMs)
-        {
-            usleep(50000);
-            waitMs += 50;
-        }
-        if (*nameSlot != rttiStrAddr)
-        {
-            Log::Error("relocations did not complete for '%s' after %dms", mangledName, waitMs);
-            return nullptr;
-        }
-    }
+    Log::Debug("typeinfo for '%s' at %p (relocated)", mangledName, typeinfo);
 
     // 4) vtable: scan for [offset_to_top=0, typeinfo_ptr] header.
     for (size_t r = 0; r < g_readableRanges.size(); r++)

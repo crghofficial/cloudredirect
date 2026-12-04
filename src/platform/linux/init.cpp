@@ -155,6 +155,26 @@ static std::string GetProcessName()
     return buf;
 }
 
+static std::string GetExeBasename()
+{
+    char buf[4096] = {};
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n <= 0) return {};
+    buf[n] = '\0';
+    const char* slash = strrchr(buf, '/');
+    return slash ? (slash + 1) : buf;
+}
+
+static bool IsSrtLauncherService(const std::string& exeName)
+{
+    static constexpr const char kSuffix[] = "srt-launcher-service";
+    constexpr size_t kSuffixLen = sizeof(kSuffix) - 1;
+    if (exeName.size() < kSuffixLen) return false;
+    if (exeName.compare(exeName.size() - kSuffixLen, kSuffixLen, kSuffix) != 0)
+        return false;
+    return exeName.size() == kSuffixLen || exeName[exeName.size() - kSuffixLen - 1] == '-';
+}
+
 static void CleanLdPreload()
 {
     char* preload = getenv("LD_PRELOAD");
@@ -166,23 +186,31 @@ static void CleanLdPreload()
         library.dli_fname && stat(library.dli_fname, &loaded) == 0;
     std::string val(preload);
     std::string cleaned;
+    bool removed = false;
     size_t pos = 0;
     while (pos < val.size())
     {
         size_t sep = val.find_first_of(": ", pos);
         if (sep == std::string::npos) sep = val.size();
         std::string entry = val.substr(pos, sep - pos);
+        const size_t slash = entry.rfind('/');
+        const std::string base = (slash == std::string::npos) ? entry : entry.substr(slash + 1);
         struct stat candidate{};
-        const bool isCloudRedirect = entry == "cloud_redirect.so" ||
+        const bool isCloudRedirect = base == "cloud_redirect.so" ||
             (haveIdentity && !entry.empty() && stat(entry.c_str(), &candidate) == 0 &&
              candidate.st_dev == loaded.st_dev && candidate.st_ino == loaded.st_ino);
-        if (!entry.empty() && !isCloudRedirect)
+        if (isCloudRedirect)
+        {
+            removed = true;
+        }
+        else if (!entry.empty())
         {
             if (!cleaned.empty()) cleaned += ':';
             cleaned += entry;
         }
         pos = sep + 1;
     }
+    if (!removed) return;
     if (cleaned.empty())
         unsetenv("LD_PRELOAD");
     else
@@ -727,9 +755,24 @@ static void* DeferredInitThread(void*)
 __attribute__((constructor))
 static void OnLoad()
 {
+    // The host-side srt-launcher-service runs alongside pressure-vessel to
+    // spawn games and desktop helpers. Strip our preload synchronously before
+    // main() so child games never inherit cloud_redirect.so.
+    if (IsSrtLauncherService(GetExeBasename())) {
+        CleanLdPreload();
+        return;
+    }
+
     std::string proc = GetProcessName();
     if (proc != "steam" && !SteamclientMapped())
         return;
+
+    // Inside pressure-vessel, pv-adverb has already handed off to the real
+    // Steam client. Strip our preload before main() spawns steamwebhelper or
+    // child tools; outer bootstrap launchers keep LD_PRELOAD for pv-adverb.
+    const char* container = getenv("container");
+    if (proc == "steam" && container && strcmp(container, "pressure-vessel") == 0)
+        CleanLdPreload();
 
     EnsureLogInit();
     DebugLog("[CR] OnLoad: target process (steam), spawning deferred init thread\n");

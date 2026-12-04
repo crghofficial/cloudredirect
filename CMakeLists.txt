@@ -570,6 +570,27 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8
         "LD_PRELOAD=$<TARGET_FILE_NAME:cloud_redirect>"
         $<TARGET_FILE:linux_preload_lifecycle_tests> $<TARGET_FILE_NAME:cloud_redirect>)
     set_tests_properties(linux_preload_lifecycle_tests PROPERTIES TIMEOUT 4)
+
+    add_test(NAME linux_preload_container_strip_tests COMMAND ${CMAKE_COMMAND} -E env
+        "XDG_CONFIG_HOME=${CMAKE_CURRENT_BINARY_DIR}/preload-fixture/config"
+        "container=pressure-vessel"
+        "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:cloud_redirect>"
+        "LD_PRELOAD=$<TARGET_FILE:linux_notify_fixture>:$<TARGET_FILE_NAME:cloud_redirect>"
+        $<TARGET_FILE:linux_preload_lifecycle_tests> $<TARGET_FILE:linux_notify_fixture>)
+    set_tests_properties(linux_preload_container_strip_tests PROPERTIES TIMEOUT 4)
+
+    add_executable(linux_preload_launcher_service_tests tests/linux_preload_lifecycle_tests.cpp)
+    set_target_properties(linux_preload_launcher_service_tests PROPERTIES
+        OUTPUT_NAME x86_64-linux-gnu-srt-launcher-service
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/preload-fixture")
+    target_link_libraries(linux_preload_launcher_service_tests PRIVATE dl)
+    add_dependencies(linux_preload_launcher_service_tests cloud_redirect)
+    add_test(NAME linux_preload_launcher_service_tests COMMAND ${CMAKE_COMMAND} -E env
+        "XDG_CONFIG_HOME=${CMAKE_CURRENT_BINARY_DIR}/preload-fixture/config"
+        "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:cloud_redirect>"
+        "LD_PRELOAD=$<TARGET_FILE_NAME:cloud_redirect>"
+        $<TARGET_FILE:linux_preload_launcher_service_tests> --expect-unset)
+    set_tests_properties(linux_preload_launcher_service_tests PROPERTIES TIMEOUT 4)
 endif()
 
 # Hook lifecycle and AutoCloud library selection run in both client architectures.

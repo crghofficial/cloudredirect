@@ -43,15 +43,21 @@ def check_library_symbols(path):
     symbols = subprocess.check_output(
         ["nm", "-D", "--defined-only", str(path)],
         text=True, env={**os.environ, "LC_ALL": "C"})
-    for required in ("CloudRedirect_CliMain", "CR_GetVersion"):
-        if not re.search(rf"\b{required}$", symbols, re.MULTILINE):
-            raise ValueError(f"Missing exported {required}")
-    leaked = re.findall(
-        r"^[0-9a-fA-F]+\s+[A-Z]\s+((?:curl_|SSL_|OPENSSL_|CRYPTO_|EVP_)\S+)$",
-        symbols, re.MULTILINE)
-    if leaked:
-        sample = ", ".join(leaked[:5])
-        raise ValueError(f"{path} exports internal static library symbols: {sample}")
+    expected = {"CloudRedirect_CliMain", "CR_GetVersion"}
+    exported = set()
+    for line in symbols.splitlines():
+        parts = line.split()
+        if len(parts) >= 3:
+            # Strip optional ELF symbol version suffix (e.g. sym@@VER).
+            exported.add(parts[2].split("@", 1)[0])
+    missing = sorted(expected - exported)
+    if missing:
+        raise ValueError(f"Missing exported {', '.join(missing)}")
+    unexpected = sorted(exported - expected)
+    if unexpected:
+        sample = ", ".join(unexpected[:5])
+        raise ValueError(
+            f"{path} exports {len(unexpected)} unexpected dynamic symbol(s): {sample}")
 
 
 def main():

@@ -39,4 +39,5 @@ release-*/
 !tests/linux_hook_dispatch_tests.cpp
 !tests/linux_inline_hook_tests.cpp
 !tests/linux_notify_fixture.c
+!tests/linux_preload_isolation_tests.cpp
 !tests/linux_stats_seed_shutdown_tests.cpp

@@ -242,8 +242,11 @@ else()
         endif()
     endif()
     # A loadable injected library must not defer missing dependency errors to
-    # Steam's dynamic loader.
-    target_link_options(cloud_redirect PRIVATE -Wl,-z,defs)
+    # Steam's dynamic loader, and must not export libstdc++ or other internal
+    # symbols that could interpose on Steam, steamwebhelper, or child games.
+    set(CR_VERSION_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/linux/cloud_redirect.version")
+    target_link_options(cloud_redirect PRIVATE -Wl,-z,defs "-Wl,--version-script=${CR_VERSION_SCRIPT}")
+    set_target_properties(cloud_redirect PROPERTIES LINK_DEPENDS "${CR_VERSION_SCRIPT}")
     # Strip in release
     if(CMAKE_BUILD_TYPE STREQUAL "Release")
         target_link_options(cloud_redirect PRIVATE -s)
@@ -625,6 +628,16 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (NOT LINUX_32BIT OR CMAKE_SIZEOF_VOID_
     target_compile_options(linux_external_library_tests PRIVATE -ffunction-sections -fdata-sections -UNDEBUG)
     target_link_options(linux_external_library_tests PRIVATE -Wl,--gc-sections)
     add_test(NAME linux_external_library_tests COMMAND linux_external_library_tests)
+
+    add_executable(linux_preload_isolation_tests tests/linux_preload_isolation_tests.cpp)
+    target_compile_definitions(linux_preload_isolation_tests PRIVATE _GLIBCXX_USE_CXX11_ABI=0)
+    target_link_libraries(linux_preload_isolation_tests PRIVATE dl pthread)
+    add_dependencies(linux_preload_isolation_tests cloud_redirect)
+    add_test(NAME linux_preload_isolation_tests COMMAND ${CMAKE_COMMAND} -E env
+        "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:cloud_redirect>"
+        "LD_PRELOAD=$<TARGET_FILE_NAME:cloud_redirect>"
+        $<TARGET_FILE:linux_preload_isolation_tests>)
+    set_tests_properties(linux_preload_isolation_tests PROPERTIES TIMEOUT 5)
 endif()
 
 # ── UI (Windows only) ───────────────────────────────────────────────────

@@ -151,7 +151,10 @@ void Deployer::checkPrerequisites()
     else if (QFile::exists(xdgDataHome() + "/cloud_redirect/cloud_redirect_cli"))
         m_cliSourcePath = xdgDataHome() + "/cloud_redirect/cloud_redirect_cli";
 
-    m_alreadyDeployed = NativeBinary::compatible(m_soDeployPath, slsDir + "/SLSsteam.so");
+    const int slsArch = NativeBinary::architecture(slsDir + "/SLSsteam.so");
+    const int soArch = NativeBinary::architecture(m_soDeployPath);
+    const int cliArch = NativeBinary::architecture(m_cliDeployPath);
+    m_alreadyDeployed = slsArch != 0 && soArch == slsArch;
     m_installedFiles = QFile::exists(m_soDeployPath) || QFile::exists(m_cliDeployPath);
 
     m_headcrabInstalled = false;
@@ -210,10 +213,26 @@ void Deployer::checkPrerequisites()
 
     if (!m_slssteamInstalled) {
         m_statusMessage = "SLSsteam is not installed. Please install SLSsteam first.";
+    } else if (slsArch == 0) {
+        m_statusMessage = "SLSsteam.so is empty or not a valid ELF library. Reinstall SLSsteam first.";
     } else if (QFile::exists(m_soDeployPath) && !m_alreadyDeployed) {
-        m_statusMessage = "The deployed library does not match the installed SLSsteam architecture.";
+        if (soArch == 0) {
+            m_statusMessage = "The deployed cloud_redirect.so is empty or invalid. Reinstall from this app.";
+        } else {
+            m_statusMessage = QString("The deployed library (%1-bit) does not match the installed SLSsteam architecture (%2-bit).")
+                .arg(soArch).arg(slsArch);
+        }
     } else if (cliNeedsRepair) {
-        m_statusMessage = "The installed CLI is missing or incompatible. Reinstall the matching CLI from the bundle.";
+        if (!QFile::exists(m_cliDeployPath)) {
+            m_statusMessage = "The installed CLI is missing. Reinstall from this app.";
+        } else if (cliArch == 0) {
+            m_statusMessage = "The installed CLI is empty or invalid. Reinstall from this app.";
+        } else if (cliArch != soArch) {
+            m_statusMessage = QString("The installed CLI (%1-bit) does not match the deployed library (%2-bit).")
+                .arg(cliArch).arg(soArch);
+        } else {
+            m_statusMessage = "The installed CLI is not executable. Reinstall from this app.";
+        }
     } else if (m_updateAvailable) {
         m_statusMessage = "The bundled build differs from the installed build.";
     } else if (m_launcherRepairAvailable) {

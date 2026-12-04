@@ -178,6 +178,45 @@ int main(int argc, char **argv)
     CHECK(readFile(launcher) == legacy);
     CHECK(deployer.undeploy());
 
+    // Headcrab cr-test quotes $INJECT_SLS, $INJECT_CR, and $STEAM_CLIENT.
+    auto quotedHeadcrab = wrapper;
+    quotedHeadcrab.replace("GameLauncher(){", "    INJECT_CR=\"LD_PRELOAD=$HOME/.local/share/CloudRedirect/cloud_redirect.so\"\nGameLauncher(){");
+    quotedHeadcrab.replace("export $INJECT_SLS", "export \"$INJECT_SLS\"");
+    quotedHeadcrab.replace("    source $STEAM_CLIENT", "    echo \"Loaded CloudRedirect\" & export \"$INJECT_CR\" &> /dev/null\n    source \"$STEAM_CLIENT\"");
+    CHECK(writeFile(launcher, quotedHeadcrab));
+    CHECK(deployer.deploy());
+    CHECK(deployer.launcherConfigured() && !deployer.launcherRepairAvailable());
+    CHECK(deployer.statusMessage().contains("Steam launcher configured"));
+    CHECK(readFile(launcher) == quotedHeadcrab);
+    CHECK(deployer.update());
+    CHECK(readFile(launcher) == quotedHeadcrab);
+
+    // Empty or corrupt deployed files must not be misreported as wrong architecture.
+    CHECK(writeFile(installed, QByteArray()));
+    deployer.checkPrerequisites();
+    CHECK(!deployer.alreadyDeployed() && deployer.installedFiles());
+    CHECK(deployer.statusMessage().contains("empty or invalid"));
+    CHECK(!deployer.statusMessage().contains("architecture"));
+    CHECK(writeFile(installed, "Not Found"));
+    deployer.checkPrerequisites();
+    CHECK(!deployer.alreadyDeployed() && deployer.statusMessage().contains("empty or invalid"));
+    CHECK(writeFile(installed, legacyCli));
+    deployer.checkPrerequisites();
+    CHECK(!deployer.alreadyDeployed());
+    CHECK(deployer.statusMessage().contains("32-bit") && deployer.statusMessage().contains("64-bit"));
+    CHECK(deployer.deploy());
+
+    CHECK(writeFile(installedCli, QByteArray()));
+    deployer.checkPrerequisites();
+    CHECK(deployer.updateAvailable() && deployer.statusMessage().contains("empty or invalid"));
+    CHECK(writeFile(installedCli, legacyCli));
+    deployer.checkPrerequisites();
+    CHECK(deployer.updateAvailable());
+    CHECK(deployer.statusMessage().contains("32-bit") && deployer.statusMessage().contains("64-bit"));
+    CHECK(deployer.update());
+    CHECK(deployer.undeploy());
+    CHECK(readFile(launcher) == quotedHeadcrab);
+
     auto unknown = wrapper;
     unknown.replace("    source ", "    export LD_PRELOAD=custom.so\n    source ");
     CHECK(writeFile(launcher, unknown));

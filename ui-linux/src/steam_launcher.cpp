@@ -88,8 +88,14 @@ Launcher readLauncher(const QString &path, const QString &library)
         return launcher;
 
     constexpr auto legacyDefinition = "INJECT_CR=\"LD_PRELOAD=$HOME/.local/share/CloudRedirect/cloud_redirect.so\"";
-    constexpr auto legacyExport = "echo \"Loaded CloudRedirect\" & export $INJECT_CR &> /dev/null";
-    constexpr auto auditExport = "echo \"Loaded SLSsteam\" & export $INJECT_SLS &> /dev/null";
+    const auto isLegacyExport = [](const QByteArray &line) {
+        return line == "echo \"Loaded CloudRedirect\" & export $INJECT_CR &> /dev/null" ||
+               line == "echo \"Loaded CloudRedirect\" & export \"$INJECT_CR\" &> /dev/null";
+    };
+    const auto isAuditExport = [](const QByteArray &line) {
+        return line == "echo \"Loaded SLSsteam\" & export $INJECT_SLS &> /dev/null" ||
+               line == "echo \"Loaded SLSsteam\" & export \"$INJECT_SLS\" &> /dev/null";
+    };
     qsizetype anchor = -1, legacyLine = -1;
     int definitions = 0;
     for (qsizetype i = 0; i < lines.size(); ++i) {
@@ -100,7 +106,7 @@ Launcher readLauncher(const QString &path, const QString &library)
             anchor = i;
         } else if (line == legacyDefinition) {
             ++definitions;
-        } else if (line == legacyExport && legacyLine < 0) {
+        } else if (isLegacyExport(line) && legacyLine < 0) {
             legacyLine = i;
         } else if (line.contains("LD_PRELOAD") || line.contains("INJECT_CR") ||
                    line.contains("cloud_redirect.so")) {
@@ -108,7 +114,7 @@ Launcher readLauncher(const QString &path, const QString &library)
         }
     }
     const qsizetype audit = legacyLine >= 0 ? anchor - 2 : anchor - 1;
-    if (audit < 0 || lines[audit].trimmed() != auditExport ||
+    if (audit < 0 || !isAuditExport(lines[audit].trimmed()) ||
         (legacyLine >= 0 ? definitions != 1 || legacyLine != anchor - 1 : definitions != 0))
         return launcher;
 

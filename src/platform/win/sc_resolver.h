@@ -61,6 +61,7 @@ struct ResolvedAddrs {
     uint32_t ccmOffConnContext;           // CCMInterface -> connection context ptr
     uint32_t userOffCcmInterface;         // CBaseUser -> CCMInterface
     uint32_t engineOffAppInfoCache;       // CSteamEngine -> CAppInfoCache
+    uint32_t pbMsgOffBody;                // CProtoBufMsgBase -> m_pProtoBufBody (0x30 old, 0x38 in 1794536281)
 
     // ── KV Injector ────────────────────────────────────────────────────
     uintptr_t getAppInfo;                 // CAppInfoCache::GetAppInfo

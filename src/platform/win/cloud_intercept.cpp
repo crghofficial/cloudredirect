@@ -107,10 +107,16 @@ static constexpr size_t SC_BDD_STOLEN_BYTES = 14;  // first 14 bytes of prologue
 static constexpr uintptr_t SC_RVA_BASYNC_SEND = 0xCF9590;
 static constexpr size_t SC_BAS_STOLEN_BYTES = 15;   // 5+5+1+4 bytes of prologue
 // CProtoBufMsg layout offsets
+// The fields after the descriptor moved by +8 in build 1794536281 (body 0x30 -> 0x38).
+// The body offset is read from CProtoBufMsgBase finalize's `cmp [rcx+XX],0`
+// guard at startup; the others keep their distance to it.
 static constexpr uint32_t CPROTOBUFMSG_OFF_DESC   = 0x08;  // typed-body descriptor vtable*
-static constexpr uint32_t CPROTOBUFMSG_OFF_CONN   = 0x1C;  // uint32_t connection handle
-static constexpr uint32_t CPROTOBUFMSG_OFF_EMSG   = 0x20;  // uint32_t EMsg | PROTO_FLAG
-static constexpr uint32_t CPROTOBUFMSG_OFF_BODY   = 0x30;  // protobuf body object*
+static constexpr uint32_t CPROTOBUFMSG_DEFAULT_OFF_BODY = 0x30;
+static std::atomic<uint32_t> g_pbOffBody{0};               // 0 = layout unknown
+static inline uint32_t PbOffBody()   { return g_pbOffBody.load(std::memory_order_relaxed); }        // protobuf body object*
+static inline uint32_t PbOffHeader() { return PbOffBody() - 0x08; }                                  // CMsgProtoBufHeader*
+static inline uint32_t PbOffEmsg()   { return PbOffBody() - 0x10; }                                  // uint32_t EMsg | PROTO_FLAG
+static inline uint32_t PbOffConn()   { return PbOffBody() - 0x14; }                                  // uint32_t connection handle
 
 // g_pJobCur (qword_1397E02C0): current CJob coroutine. CJobID at CJob+32.
 // Only valid on BMainLoop/job thread (yield primitives assert g_pJobCur != NULL).
@@ -354,6 +360,13 @@ static void RunAutoResolver() {
     kv.kvSetString         = g_resolved.kvSetString;
     kv.appInfoCacheOffset  = g_resolved.engineOffAppInfoCache;
     SteamKvInjector::Configure(kv);
+
+    g_pbOffBody.store(g_resolved.pbMsgOffBody, std::memory_order_relaxed);
+    if (!g_resolved.pbMsgOffBody)
+        LOG("[Resolver] CProtoBufMsg layout unknown -- message hooks that read it stay disabled");
+    else if (g_resolved.pbMsgOffBody != CPROTOBUFMSG_DEFAULT_OFF_BODY)
+        LOG("[Resolver] CProtoBufMsg body at +0x%X (header +0x%X, emsg +0x%X, conn +0x%X)",
+            PbOffBody(), PbOffHeader(), PbOffEmsg(), PbOffConn());
 }
 
 static std::string g_steamPath;
@@ -625,7 +638,101 @@ void SetNamespaceApps(const uint32_t* appIds, uint32_t count,
     g_namespaceApps = std::move(next);
 }
 
-static uintptr_t FindCurrentUser();
+// CSteamEngine/CBaseUser layout. The defaults are from older builds; Steam
+// moves these fields between releases (1794536281 no longer matches), so they
+// are re-derived at runtime: the user map is the CUtlSortedVector whose entries
+// point at a CUser that embeds a CCMInterface (vtable known from RTTI).
+static std::atomic<uint32_t> g_engineOffUserMap{ENGINE_OFF_USER_MAP};
+static std::atomic<uint32_t> g_userOffCcm{USER_OFF_CCMINTERFACE};
+static std::atomic<bool>     g_engineLayoutCalibrated{false};
+static std::atomic<uint64_t> g_lastLayoutCalibrationTick{0};
+
+static constexpr uint32_t ENGINE_LAYOUT_SCAN_END = 0x4000;
+static constexpr uint32_t USER_CCM_SCAN_END      = 0x400;
+static constexpr int32_t  USER_MAP_MAX_COUNT     = 64;
+
+static bool IsReadableRange(uintptr_t p, size_t n) {
+    if (p < 0x10000 || p + n < p) return false;
+    MEMORY_BASIC_INFORMATION mbi = {};
+    if (!VirtualQuery(reinterpret_cast<void*>(p), &mbi, sizeof(mbi))) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+    return p + n <= reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+}
+
+static bool UserEmbedsCcmAt(uintptr_t user, uint32_t off, uintptr_t ccmVtable) {
+    if (!IsReadableRange(user + off, sizeof(uintptr_t))) return false;
+    uintptr_t vt = 0;
+    __try { vt = *reinterpret_cast<const uintptr_t*>(user + off); }
+    __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+    return vt == ccmVtable;
+}
+
+// Reads the CUtlSortedVector header at engine+off. False if it does not look like one.
+static bool ReadUserMap(uintptr_t engine, uint32_t off, uintptr_t& arrayPtr, int32_t& count) {
+    arrayPtr = 0; count = 0;
+    if (!IsReadableRange(engine + off, 20)) return false;
+    __try {
+        arrayPtr = *reinterpret_cast<const uintptr_t*>(engine + off);
+        count = *reinterpret_cast<const int32_t*>(engine + off + 16);
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+    if (!arrayPtr || count <= 0 || count > USER_MAP_MAX_COUNT) return false;
+    return IsReadableRange(arrayPtr, static_cast<size_t>(count) * 16);
+}
+
+// True if some entry of the map at engine+off points at a CUser embedding the
+// CCMInterface. On success outUserOff is the CCMInterface offset in CUser.
+static bool ProbeUserMap(uintptr_t engine, uint32_t off, uintptr_t ccmVtable,
+                         uint32_t preferredUserOff, uint32_t& outUserOff) {
+    uintptr_t arrayPtr = 0; int32_t count = 0;
+    if (!ReadUserMap(engine, off, arrayPtr, count)) return false;
+    for (int32_t i = 0; i < count; ++i) {
+        uintptr_t user = 0;
+        __try { user = *reinterpret_cast<const uintptr_t*>(arrayPtr + (uintptr_t)i * 16 + 8); }
+        __except(EXCEPTION_EXECUTE_HANDLER) { continue; }
+        if (!IsReadableRange(user, 8)) continue;
+        if (UserEmbedsCcmAt(user, preferredUserOff, ccmVtable)) { outUserOff = preferredUserOff; return true; }
+        for (uint32_t uoff = 0; uoff < USER_CCM_SCAN_END; uoff += 8) {
+            if (uoff != preferredUserOff && UserEmbedsCcmAt(user, uoff, ccmVtable)) {
+                outUserOff = uoff;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool CalibrateEngineLayout(uintptr_t engine) {
+    uintptr_t ccmVtable = SC_RESOLVE(ccmInterfaceVtable);
+    if (!ccmVtable) return false;
+
+    const uint32_t knownMapOff  = g_engineOffUserMap.load(std::memory_order_relaxed);
+    const uint32_t knownUserOff = g_userOffCcm.load(std::memory_order_relaxed);
+    uint32_t userOff = knownUserOff;
+    uint32_t mapOff = 0;
+    int matches = 0;
+
+    if (ProbeUserMap(engine, knownMapOff, ccmVtable, knownUserOff, userOff)) {
+        mapOff = knownMapOff;
+        matches = 1;
+    } else {
+        for (uint32_t off = 0x40; off < ENGINE_LAYOUT_SCAN_END; off += 8) {
+            uint32_t uo = knownUserOff;
+            if (!ProbeUserMap(engine, off, ccmVtable, knownUserOff, uo)) continue;
+            if (++matches == 1) { mapOff = off; userOff = uo; }
+            else LOG("[CCM] Layout scan: additional user-map candidate at engine+0x%X", off);
+        }
+    }
+    if (!matches) return false;  // not logged in yet, or layout unrecognized
+
+    g_engineOffUserMap.store(mapOff, std::memory_order_relaxed);
+    g_userOffCcm.store(userOff, std::memory_order_relaxed);
+    g_engineLayoutCalibrated.store(true, std::memory_order_release);
+    LOG("[CCM] Engine layout: user map at engine+0x%X, CCMInterface at CUser+0x%X%s",
+        mapOff, userOff,
+        (mapOff == ENGINE_OFF_USER_MAP && userOff == USER_OFF_CCMINTERFACE) ? " (defaults)" : " (re-derived)");
+    return true;
+}
 
 static uintptr_t FindCurrentUser() {
     if (!g_steamClientBase) {
@@ -636,39 +743,49 @@ static uintptr_t FindCurrentUser() {
 
     uintptr_t engineGlobal = SC_RESOLVE(globalEngine);
     if (!engineGlobal) return 0;
-    uintptr_t* pEngineGlobal = (uintptr_t*)engineGlobal;
     uintptr_t engine = 0;
-    __try { engine = *pEngineGlobal; } __except(EXCEPTION_EXECUTE_HANDLER) { return 0; }
+    __try { engine = *(uintptr_t*)engineGlobal; } __except(EXCEPTION_EXECUTE_HANDLER) { return 0; }
     if (!engine) return 0;
 
+    if (!g_engineLayoutCalibrated.load(std::memory_order_acquire)) {
+        // Throttled: callers poll this from the packet path until login completes.
+        uint64_t now = GetTickCount64();
+        uint64_t last = g_lastLayoutCalibrationTick.load(std::memory_order_relaxed);
+        if (last && now - last < 1000) return 0;
+        g_lastLayoutCalibrationTick.store(now, std::memory_order_relaxed);
+        if (!CalibrateEngineLayout(engine)) return 0;
+    }
+
+    uintptr_t ccmVtable = SC_RESOLVE(ccmInterfaceVtable);
+    const uint32_t userOff = g_userOffCcm.load(std::memory_order_relaxed);
+    uintptr_t arrayPtr = 0; int32_t count = 0;
+    if (!ReadUserMap(engine, g_engineOffUserMap.load(std::memory_order_relaxed), arrayPtr, count))
+        return 0;
+
+    // Prefer the entry named by the global user handle when that field still
+    // lines up; otherwise take the only entry that holds a live CCMInterface.
     uint32_t globalHandle = 0;
-    __try { globalHandle = *(uint32_t*)(engine + ENGINE_OFF_GLOBAL_HANDLE); }
-    __except(EXCEPTION_EXECUTE_HANDLER) { return 0; }
-    if (globalHandle == 0) return 0;
+    if (IsReadableRange(engine + ENGINE_OFF_GLOBAL_HANDLE, 4)) {
+        __try { globalHandle = *(uint32_t*)(engine + ENGINE_OFF_GLOBAL_HANDLE); }
+        __except(EXCEPTION_EXECUTE_HANDLER) { globalHandle = 0; }
+    }
 
-    uintptr_t userMapBase = engine + ENGINE_OFF_USER_MAP;
-    uintptr_t arrayPtr = 0;
-    int32_t count = 0;
-    __try {
-        arrayPtr = *(uintptr_t*)(userMapBase);
-        count = *(int32_t*)(userMapBase + 16);
-    } __except(EXCEPTION_EXECUTE_HANDLER) { return 0; }
-
-    if (!arrayPtr || count <= 0 || count > 64) return 0;
-
-    uintptr_t userPtr = 0;
-    __try {
-        for (int32_t i = 0; i < count; i++) {
-            uintptr_t entry = arrayPtr + (uintptr_t)i * 16;
-            uint32_t handle = *(uint32_t*)entry;
-            if (handle == globalHandle) {
-                userPtr = *(uintptr_t*)(entry + 8);
-                break;
-            }
-        }
-    } __except(EXCEPTION_EXECUTE_HANDLER) { return 0; }
-
-    return userPtr;
+    uintptr_t onlyValid = 0;
+    int validCount = 0;
+    for (int32_t i = 0; i < count; i++) {
+        uintptr_t entry = arrayPtr + (uintptr_t)i * 16;
+        uint32_t handle = 0;
+        uintptr_t user = 0;
+        __try {
+            handle = *(uint32_t*)entry;
+            user = *(uintptr_t*)(entry + 8);
+        } __except(EXCEPTION_EXECUTE_HANDLER) { return 0; }
+        if (!UserEmbedsCcmAt(user, userOff, ccmVtable)) continue;
+        if (globalHandle && handle == globalHandle) return user;
+        onlyValid = user;
+        ++validCount;
+    }
+    return validCount == 1 ? onlyValid : 0;
 }
 
 // Scan for CUser accountId offset: find UserGameStats_%u string -> code xref ->
@@ -1026,7 +1143,7 @@ static void* FindCCMInterface() {
     if (!userPtr) return nullptr;
 
     // CCMInterface is embedded at CBaseUser+72 (0x48)
-    uintptr_t ccm = userPtr + USER_OFF_CCMINTERFACE;
+    uintptr_t ccm = userPtr + g_userOffCcm.load(std::memory_order_relaxed);
 
     // Validate by checking vtable matches CCMInterface::vftable
     uintptr_t expectedVtable = SC_RESOLVE(ccmInterfaceVtable);
@@ -1035,8 +1152,8 @@ static void* FindCCMInterface() {
     __try { actualVtable = *(uintptr_t*)ccm; } __except(EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
 
     if (actualVtable != expectedVtable) {
-        LOG("[CCM] Vtable mismatch at CUser+72: expected=%p actual=%p", 
-            (void*)expectedVtable, (void*)actualVtable);
+        LOG("[CCM] Vtable mismatch at CUser+0x%X: expected=%p actual=%p",
+            g_userOffCcm.load(std::memory_order_relaxed), (void*)expectedVtable, (void*)actualVtable);
         return nullptr;
     }
 
@@ -1516,8 +1633,9 @@ static void ApplyLastPlayedUpdate(const std::vector<uint8_t>& respBody) {
         return;
     }
 
-    // Stack CProtoBufMsg: [0]=vtable, [1]=descriptor, [6]=inner body (from init).
-    uintptr_t wrapper[11] = {0};
+    // Stack CProtoBufMsg: [0]=vtable, [1]=descriptor, inner body at PbOffBody() (from init).
+    // Sized with headroom: the object grew by 8 bytes in 1794536281.
+    alignas(16) uintptr_t wrapper[16] = {0};
     using MsgCtorFn = void(__fastcall*)(void* self, int a2, int a3);
     using MsgInitFn = void(__fastcall*)(void* self);
     using MsgDtorFn = void(__fastcall*)(void* self);
@@ -1530,7 +1648,7 @@ static void ApplyLastPlayedUpdate(const std::vector<uint8_t>& respBody) {
     uintptr_t writerAddr = SC_RESOLVE(playtimeWriter);
     uintptr_t wrapVt = SC_RESOLVE(respWrapperVtable);
     uintptr_t descAddr = SC_RESOLVE(respDescriptor);
-    if (!ctorAddr || !initAddr || !dtorAddr || !writerAddr || !wrapVt || !descAddr) {
+    if (!ctorAddr || !initAddr || !dtorAddr || !writerAddr || !wrapVt || !descAddr || !PbOffBody()) {
         LOG("[Stats] ApplyLastPlayedUpdate: skipped (playtime subsystem not resolved)");
         return;
     }
@@ -1545,7 +1663,7 @@ static void ApplyLastPlayedUpdate(const std::vector<uint8_t>& respBody) {
         wrapper[1] = descAddr;
         msgInit(wrapper);
 
-        uintptr_t inner = wrapper[6]; // m_pProtoBufBody (the inner MessageLite)
+        uintptr_t inner = *(uintptr_t*)((uint8_t*)wrapper + PbOffBody()); // m_pProtoBufBody (the inner MessageLite)
         if (!inner) {
             LOG("[Stats] ApplyLastPlayedUpdate: inner body alloc failed");
             msgDtor(wrapper);
@@ -1568,9 +1686,23 @@ static void ApplyLastPlayedUpdate(const std::vector<uint8_t>& respBody) {
             // Persist LastPlayedTimesSyncTime (sub_1389DA1D0 tail).
             __try {
                 uintptr_t reg = pUser + USER_OFF_REGISTRY;
-                auto regWrite = (RegWriteFn)(*(uintptr_t*)(*(uintptr_t*)reg + 80));
+                uintptr_t regVt = *(uintptr_t*)reg;
+                uintptr_t regWriteAddr = *(uintptr_t*)(regVt + 80);
+                // USER_OFF_REGISTRY is a fixed offset from an older build: only call
+                // through it when it still points at a vtable and code in steamclient.
+                const uintptr_t scLo = SigScanner::GetImageBase();
+                const uintptr_t scHi = scLo + SigScanner::GetImageSize();
+                const bool regLooksValid =
+                    regVt >= SigScanner::GetRdataBase() &&
+                    regVt < SigScanner::GetRdataBase() + SigScanner::GetRdataSize() &&
+                    regWriteAddr >= SigScanner::GetTextBase() &&
+                    regWriteAddr < SigScanner::GetTextBase() + SigScanner::GetTextSize() &&
+                    regWriteAddr >= scLo && regWriteAddr < scHi;
+                auto regWrite = (RegWriteFn)regWriteAddr;
                 uintptr_t keyPtr = SC_RESOLVE(regKeySyncTime);
-                if (keyPtr) {
+                if (!regLooksValid) {
+                    LOG("[Stats] ApplyLastPlayedUpdate: CUser registry offset stale, skipping sync-time write");
+                } else if (keyPtr) {
                     const char* key = *(const char**)keyPtr;
                     regWrite((void*)reg, 3, key, syncTime);
                 } else {
@@ -5510,15 +5642,15 @@ static uint8_t __fastcall BAsyncSendHook(void* pMsg, uint32_t connHandle) {
     // Capture CM connection handle for schema-fetch injection.
     if (connHandle && pMsg) {
         // Prefer the conn from Steam's own GetUserStats (818 -> 819 reply path).
-        uint32_t hookEmsg = *(uint32_t*)((uintptr_t)pMsg + CPROTOBUFMSG_OFF_EMSG) & EMSG_MASK;
+        uint32_t hookEmsg = *(uint32_t*)((uintptr_t)pMsg + PbOffEmsg()) & EMSG_MASK;
         if (hookEmsg == EMSG_CLIENT_GET_USER_STATS) {
             if (g_statsConnHandle.exchange(connHandle, std::memory_order_relaxed) != connHandle)
                 LOG("[Schema] captured CM conn=%u from Steam's own GetUserStats", connHandle);
         }
         // Capture session fields from any outgoing message for injected 818s.
         if (!g_hdrCaptured.load(std::memory_order_relaxed)) {
-            void* ownHdr = *(void**)((uintptr_t)pMsg + 0x28);
-            if (ownHdr) {
+            void* ownHdr = *(void**)((uintptr_t)pMsg + PbOffHeader());
+            if (ownHdr && IsReadableRange((uintptr_t)ownHdr, 160)) {
                 uint8_t* hb = (uint8_t*)ownHdr;
                 uint64_t sid = *(uint64_t*)(hb + 104);
                 uint32_t ses = *(uint32_t*)(hb + 112);
@@ -5538,14 +5670,14 @@ static uint8_t __fastcall BAsyncSendHook(void* pMsg, uint32_t connHandle) {
         MaybeScheduleSchemaSweep();
     }
     if (HasNamespaceApps() && pMsg && g_serializeToArray && g_parseFromArray) {
-        uint32_t emsgRaw = *(uint32_t*)((uintptr_t)pMsg + CPROTOBUFMSG_OFF_EMSG);
+        uint32_t emsgRaw = *(uint32_t*)((uintptr_t)pMsg + PbOffEmsg());
         uint32_t emsg = emsgRaw & EMSG_MASK;
 
         if (emsg == EMSG_CLIENT_GAMES_PLAYED ||
             emsg == EMSG_CLIENT_GAMES_PLAYED_NO_DATABLOB ||
             emsg == EMSG_CLIENT_GAMES_PLAYED_WITH_DATABLOB) {
 
-            void* bodyObj = *(void**)((uintptr_t)pMsg + CPROTOBUFMSG_OFF_BODY);
+            void* bodyObj = *(void**)((uintptr_t)pMsg + PbOffBody());
             if (bodyObj) {
                 // Observe games-played for playtime session tracking (gated by sync_playtime).
                 if (MetadataSync::PlaytimeEnabled()) {
@@ -5567,7 +5699,7 @@ static uint8_t __fastcall BAsyncSendHook(void* pMsg, uint32_t connHandle) {
         else if (emsg == EMSG_CLIENT_STORE_USER_STATS2 &&
                  MetadataSync::AchievementsEnabled()) {
             // Client sends on achievement/stat unlock. Re-read native blob to sync new unlocks.
-            void* bodyObj = *(void**)((uintptr_t)pMsg + CPROTOBUFMSG_OFF_BODY);
+            void* bodyObj = *(void**)((uintptr_t)pMsg + PbOffBody());
             if (bodyObj) {
                 auto observeBytes = SerializeBodyToBytes(bodyObj);
                 if (!observeBytes.empty()) {
@@ -5580,7 +5712,7 @@ static uint8_t __fastcall BAsyncSendHook(void* pMsg, uint32_t connHandle) {
         else if (emsg == EMSG_CLIENT_GET_USER_STATS &&
                  MetadataSync::AchievementsEnabled()) {
             // Namespace apps: inject our 819 and suppress 818 to prevent CM clobbering.
-            void* bodyObj = *(void**)((uintptr_t)pMsg + CPROTOBUFMSG_OFF_BODY);
+            void* bodyObj = *(void**)((uintptr_t)pMsg + PbOffBody());
             if (bodyObj) {
                 auto reqBytes = SerializeBodyToBytes(bodyObj);
                 if (!reqBytes.empty()) {
@@ -5936,9 +6068,9 @@ static bool SendSchemaRequest(uint32_t appId, uint64_t ownerId, uint32_t connHan
     g_pbMsgCtor(msg, (int)EMSG_CLIENT_GET_USER_STATS, 0);     // base ctor: emsg=818
     *(void**)(msg + 0) = g_getUserStatsVtbl;                  // install typed vftable
     *(void**)(msg + CPROTOBUFMSG_OFF_DESC) = g_getUserStatsDesc; // typed-body descriptor
-    g_pbMsgFinalize(msg);                                      // allocate body at +0x30
+    g_pbMsgFinalize(msg);                                      // allocate body at PbOffBody()
 
-    void* body = *(void**)(msg + CPROTOBUFMSG_OFF_BODY);
+    void* body = *(void**)(msg + PbOffBody());
     if (!body) { g_pbMsgCleanup(msg); return false; }
 
     // Header requirements:
@@ -5946,7 +6078,7 @@ static bool SendSchemaRequest(uint32_t appId, uint64_t ownerId, uint32_t connHan
     //  2. Session fields (steamid, sessionid, realm, jobid_source): CM drops without.
     // Offsets: +104 steamid, +112 sessionid, +156 realm, +208 jobid_source
     static std::atomic<uint64_t> s_jobIdCounter{0x5C00000000000001ull};
-    if (void* hdr = *(void**)(msg + 0x28)) {
+    if (void* hdr = *(void**)(msg + PbOffHeader())) {
         uint8_t* h = (uint8_t*)hdr;
         *(int32_t*)(h + 192) = -1;                         // expiry = -1 (no deadline)
         *(uint32_t*)(h + 16) &= ~0x4000000u;               // clear "no reply expected"
@@ -5972,7 +6104,7 @@ static bool SendSchemaRequest(uint32_t appId, uint64_t ownerId, uint32_t connHan
     bool ok = ParseBytesToBody(body, w.Data().data(), w.Size());
     if (!ok) { g_pbMsgCleanup(msg); return false; }
 
-    *(uint32_t*)(msg + CPROTOBUFMSG_OFF_CONN) = connHandle;
+    *(uint32_t*)(msg + PbOffConn()) = connHandle;
 
     // The 819 response is correlated by game_id (appid); see TryHandleSchemaResponse.
     auto basend = reinterpret_cast<BAsyncSendFn>(g_basOriginal);
@@ -6245,6 +6377,10 @@ void InstallGamesPlayedHook() {
     uintptr_t basAddr = SC_RESOLVE(bAsyncSend);
     if (!basAddr) {
         LOG("[GamesPlayed] BAsyncSend not resolved -- skipping hook");
+        return;
+    }
+    if (!PbOffBody()) {
+        LOG("[GamesPlayed] CProtoBufMsg layout not resolved -- skipping hook");
         return;
     }
     g_basOrigAddr = reinterpret_cast<uint8_t*>(basAddr);

@@ -1,5 +1,7 @@
 #include "backend.h"
+#include "oauthservice.h"
 #include "utils.h"
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -34,6 +36,111 @@ static const char* GDRIVE_CLIENT_ID = "1072944905499-vm2v2i5dvn0a0d2o4ca36i1vge8
 static const char* GDRIVE_CLIENT_SECRET = "v6V3fKV_zWU7iw1DrpO1rknX";
 static const char* ONEDRIVE_CLIENT_ID = "b15665d9-eda6-4092-8539-0eec376afd59";
 static const char* ONEDRIVE_CLIENT_SECRET = "qtyfaBBYA403=unZUP40~_#";
+
+static bool isValidCustomGoogleClientId(const QString &clientId)
+{
+    static const QString kSuffix = QStringLiteral(".apps.googleusercontent.com");
+    if (clientId.size() <= kSuffix.size() || clientId.size() > 256) return false;
+    for (QChar ch : clientId) {
+        if (ch.unicode() <= 0x20 || ch.unicode() >= 0x7f) return false;
+    }
+    return clientId.endsWith(kSuffix);
+}
+
+static QString computeGoogleClientHash(const QString &clientId)
+{
+    QByteArray h = QCryptographicHash::hash(clientId.toUtf8(), QCryptographicHash::Sha1);
+    return QString::fromLatin1(h.left(8).toHex());
+}
+
+static QString maskGoogleClientId(const QString &clientId)
+{
+    if (clientId.size() <= 16) return QStringLiteral("<custom>");
+    return clientId.left(8) + QStringLiteral("...") + clientId.right(6);
+}
+
+static QString gdriveOAuthClientFilePath()
+{
+    return crConfigDir() + QStringLiteral("/gdrive_oauth_client.json");
+}
+
+static bool readGDriveCustomCredentials(QString &outClientId, QString &outClientSecret)
+{
+    outClientId.clear();
+    outClientSecret.clear();
+    QFile f(gdriveOAuthClientFilePath());
+    if (!f.open(QIODevice::ReadOnly)) return false;
+    QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+    f.close();
+    if (!doc.isObject()) return false;
+    QJsonObject obj = doc.object();
+    QString cid = obj.value("client_id").toString().trimmed();
+    QString csec = obj.value("client_secret").toString().trimmed();
+    if (!isValidCustomGoogleClientId(cid)) return false;
+    outClientId = cid;
+    outClientSecret = csec;
+    return true;
+}
+
+static bool writeGDriveCustomCredentials(const QString &clientId, const QString &clientSecret)
+{
+    QDir().mkpath(crConfigDir());
+    QJsonObject obj;
+    obj["client_id"] = clientId;
+    if (!clientSecret.isEmpty()) obj["client_secret"] = clientSecret;
+    const QByteArray data = QJsonDocument(obj).toJson(QJsonDocument::Indented);
+    const QString dest = gdriveOAuthClientFilePath();
+    const QString tmp = dest + QStringLiteral(".tmp");
+    int fd = open(tmp.toUtf8().constData(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return false;
+    ssize_t written = 0;
+    while (written < data.size()) {
+        ssize_t n = ::write(fd, data.constData() + written, data.size() - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            unlink(tmp.toUtf8().constData());
+            return false;
+        }
+        written += n;
+    }
+    ::close(fd);
+    if (rename(tmp.toUtf8().constData(), dest.toUtf8().constData()) != 0) {
+        unlink(tmp.toUtf8().constData());
+        return false;
+    }
+    return true;
+}
+
+static QString customGDriveTokenPathForClient(const QString &clientId)
+{
+    QString hash8 = computeGoogleClientHash(clientId).left(8);
+    return crConfigDir() + QStringLiteral("/tokens_gdrive_custom_") + hash8 + QStringLiteral(".json");
+}
+
+static bool isGDriveTokenValidForHash(const QString &tokenPath, bool expectCustom, const QString &expectedHash)
+{
+    QFile f(tokenPath);
+    if (!f.open(QIODevice::ReadOnly)) return false;
+    QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+    f.close();
+    if (!doc.isObject()) return false;
+    QJsonObject obj = doc.object();
+    if (obj.value("refresh_token").toString().isEmpty()) return false;
+    QString tokHash = obj.value("oauth_client_hash").toString();
+    if (expectCustom) {
+        return !tokHash.isEmpty() && tokHash == expectedHash;
+    }
+    return tokHash.isEmpty() || tokHash == expectedHash;
+}
+
+static bool isSteamProcessRunning()
+{
+    QProcess p;
+    p.start(QStringLiteral("pgrep"), {QStringLiteral("-x"), QStringLiteral("steam")});
+    if (!p.waitForFinished(1000)) return false;
+    return p.exitCode() == 0;
+}
 
 static void copyDir(const QString &src, const QString &dst, QJsonArray &undoOps, uint appId)
 {
@@ -321,20 +428,21 @@ void Backend::loadConfig()
     QJsonObject obj = doc.object();
     m_providerName = obj.value("provider").toString("local");
     m_syncFolderPath = obj.value("sync_folder_path").toString();
+    m_gdriveOAuthMode = obj.value("gdrive_oauth_mode").toString("default");
+    if (m_gdriveOAuthMode != "custom") m_gdriveOAuthMode = "default";
     m_notificationsEnabled = obj.value("notifications_enabled").toBool(true);
     m_statsSyncEnabled = obj.value("stats_sync_enabled").toBool(true);
     m_syncAchievements = obj.value("sync_achievements").toBool(false);
     m_syncPlaytime = obj.value("sync_playtime").toBool(false);
-    fprintf(stderr, "[Backend] loadConfig: provider=%s syncFolder=%s notifications=%s\n",
-        m_providerName.toUtf8().constData(), m_syncFolderPath.toUtf8().constData(),
+    fprintf(stderr, "[Backend] loadConfig: provider=%s gdriveOAuth=%s syncFolder=%s notifications=%s\n",
+        m_providerName.toUtf8().constData(),
+        m_gdriveOAuthMode.toUtf8().constData(),
+        m_syncFolderPath.toUtf8().constData(),
         m_notificationsEnabled ? "true" : "false");
 
     m_providerAuthenticated = false;
     if (m_providerName == "gdrive" || m_providerName == "onedrive") {
-        QString tokenPath = defaultTokenPath(m_providerName);
-        if (QFile::exists(tokenPath)) {
-            m_providerAuthenticated = true;
-        }
+        m_providerAuthenticated = isProviderAuthenticated(m_providerName);
     } else if (m_providerName == "r2") {
         m_providerAuthenticated = r2CredentialsValid(r2CredentialPath());
     } else if (m_providerName == "s3") {
@@ -396,6 +504,10 @@ void Backend::saveConfig()
     
     obj["provider"] = m_providerName;
     obj["sync_folder_path"] = m_syncFolderPath;
+    if (m_gdriveOAuthMode == "custom")
+        obj["gdrive_oauth_mode"] = QStringLiteral("custom");
+    else
+        obj.remove("gdrive_oauth_mode");
     obj["notifications_enabled"] = m_notificationsEnabled;
     obj["stats_sync_enabled"] = m_statsSyncEnabled;
     obj["sync_achievements"] = m_syncAchievements;
@@ -838,8 +950,20 @@ int Backend::remoteOnlyAppCount() const {
 QString Backend::readAccessToken() const
 {
     QString tokenPath;
+    QString gdriveCid = QString::fromLatin1(GDRIVE_CLIENT_ID);
+    QString gdriveSec = QString::fromLatin1(GDRIVE_CLIENT_SECRET);
+    bool gdriveCustom = false;
     if (m_providerName == "gdrive") {
-        tokenPath = m_providerPath.isEmpty() ? defaultTokenPath("gdrive") : m_providerPath;
+        if (m_gdriveOAuthMode == "custom") {
+            QString cid, csec;
+            if (!readGDriveCustomCredentials(cid, csec)) return QString();
+            gdriveCid = cid;
+            gdriveSec = csec;
+            gdriveCustom = true;
+            tokenPath = customGDriveTokenPathForClient(cid);
+        } else {
+            tokenPath = m_providerPath.isEmpty() ? defaultTokenPath("gdrive") : m_providerPath;
+        }
     } else if (m_providerName == "onedrive") {
         tokenPath = m_providerPath.isEmpty() ? defaultTokenPath("onedrive") : m_providerPath;
     } else {
@@ -852,6 +976,14 @@ QString Backend::readAccessToken() const
     QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
     f.close();
     QJsonObject obj = doc.object();
+    if (m_providerName == "gdrive") {
+        QString expectedHash = computeGoogleClientHash(gdriveCid);
+        QString tokHash = obj.value("oauth_client_hash").toString();
+        if (gdriveCustom ? (tokHash.isEmpty() || tokHash != expectedHash)
+                         : (!tokHash.isEmpty() && tokHash != expectedHash)) {
+            return QString();
+        }
+    }
     
     // Check if token is expired and refresh if needed
     qint64 expiresAt = obj.value("expires_at").toInteger(0);
@@ -871,8 +1003,10 @@ QString Backend::readAccessToken() const
         // Synchronous refresh with reduced timeout
         QNetworkAccessManager nam;
         QUrlQuery body;
-        body.addQueryItem("client_id", m_providerName == "onedrive" ? ONEDRIVE_CLIENT_ID : GDRIVE_CLIENT_ID);
-        body.addQueryItem("client_secret", m_providerName == "onedrive" ? ONEDRIVE_CLIENT_SECRET : GDRIVE_CLIENT_SECRET);
+        body.addQueryItem("client_id", m_providerName == "onedrive" ? QString::fromLatin1(ONEDRIVE_CLIENT_ID) : gdriveCid);
+        QString secretToSend = m_providerName == "onedrive" ? QString::fromLatin1(ONEDRIVE_CLIENT_SECRET) : gdriveSec;
+        if (!secretToSend.isEmpty())
+            body.addQueryItem("client_secret", secretToSend);
         body.addQueryItem("refresh_token", refreshToken);
         body.addQueryItem("grant_type", "refresh_token");
         if (m_providerName == "onedrive")
@@ -1634,8 +1768,207 @@ bool Backend::isProviderAuthenticated(const QString &provider) const
     if (provider == "s3")
         return s3CredentialsValid(s3CredentialPath());
 
+    if (provider == "gdrive") {
+        if (m_gdriveOAuthMode == "custom") {
+            QString cid, csec;
+            if (!readGDriveCustomCredentials(cid, csec)) return false;
+            return isGDriveTokenValidForHash(
+                customGDriveTokenPathForClient(cid), true, computeGoogleClientHash(cid));
+        }
+        return isGDriveTokenValidForHash(
+            defaultTokenPath("gdrive"), false,
+            computeGoogleClientHash(QString::fromLatin1(GDRIVE_CLIENT_ID)));
+    }
+
     QString tokenPath = defaultTokenPath(provider);
     return QFile::exists(tokenPath);
+}
+
+QVariantMap Backend::getGDriveOAuthSettings() const
+{
+    QVariantMap m;
+    QString cid, csec;
+    bool hasCustomCreds = readGDriveCustomCredentials(cid, csec);
+    bool defaultAuth = isGDriveTokenValidForHash(
+        defaultTokenPath("gdrive"), false,
+        computeGoogleClientHash(QString::fromLatin1(GDRIVE_CLIENT_ID)));
+    bool customAuth = hasCustomCreds && isGDriveTokenValidForHash(
+        customGDriveTokenPathForClient(cid), true, computeGoogleClientHash(cid));
+
+    m["mode"] = m_gdriveOAuthMode;
+    m["custom_active"] = (m_gdriveOAuthMode == "custom");
+    m["has_custom_credentials"] = hasCustomCreds;
+    m["client_id"] = hasCustomCreds ? cid : QString();
+    m["masked_client_id"] = hasCustomCreds ? maskGoogleClientId(cid) : QString();
+    m["has_secret"] = hasCustomCreds && !csec.isEmpty();
+    m["has_default_token"] = defaultAuth;
+    m["has_custom_token"] = customAuth;
+    m["has_local_saves"] = !m_apps.isEmpty();
+    m["steam_running"] = isSteamProcessRunning();
+    return m;
+}
+
+QVariantMap Backend::importGDriveOAuthJson(const QString &fileUrlOrPath) const
+{
+    QVariantMap out;
+    out["ok"] = false;
+    QString path = fileUrlOrPath;
+    if (path.startsWith("file://"))
+        path = QUrl(path).toLocalFile();
+    if (path.isEmpty()) {
+        out["error"] = "No file selected.";
+        return out;
+    }
+
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        out["error"] = "Cannot open the selected JSON file.";
+        return out;
+    }
+    QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+    f.close();
+    if (!doc.isObject()) {
+        out["error"] = "Selected file is not valid JSON.";
+        return out;
+    }
+
+    QJsonObject root = doc.object();
+    QJsonObject src = root;
+    QString clientType = QStringLiteral("plain");
+    if (root.value("installed").isObject()) {
+        src = root.value("installed").toObject();
+        clientType = QStringLiteral("installed");
+    } else if (root.value("web").isObject()) {
+        src = root.value("web").toObject();
+        clientType = QStringLiteral("web");
+    }
+
+    QString cid = src.value("client_id").toString().trimmed();
+    QString csec = src.value("client_secret").toString().trimmed();
+    if (!isValidCustomGoogleClientId(cid)) {
+        out["error"] = "JSON does not contain a valid Google OAuth client_id (*.apps.googleusercontent.com).";
+        return out;
+    }
+    out["ok"] = true;
+    out["client_id"] = cid;
+    out["client_secret"] = csec;
+    out["client_type"] = clientType;
+    return out;
+}
+
+QString Backend::startCustomGDriveOAuth(const QString &clientId, const QString &clientSecret)
+{
+    if (!m_oauth) return QStringLiteral("OAuth service is not available.");
+    const QString cid = clientId.trimmed();
+    QString csec = clientSecret.trimmed();
+    if (!isValidCustomGoogleClientId(cid)) {
+        return QStringLiteral("Invalid Google OAuth Client ID. It must end with .apps.googleusercontent.com and contain no spaces.");
+    }
+    if (csec.isEmpty()) {
+        QString existingCid, existingSec;
+        if (readGDriveCustomCredentials(existingCid, existingSec) && existingCid == cid) {
+            csec = existingSec;
+        }
+    }
+    if (csec.isEmpty()) {
+        return QStringLiteral("OAuth Client Secret is required for Google Desktop OAuth clients.");
+    }
+    for (QChar ch : csec) {
+        if (ch.unicode() <= 0x20 || ch.unicode() >= 0x7f) {
+            return QStringLiteral("OAuth Client Secret contains invalid whitespace or control characters.");
+        }
+    }
+
+    // Keep credentials pending in memory until browser auth + Drive API check succeed.
+    // The currently active config.json and default/previous credentials remain untouched on failure.
+    m_pendingCustomClientId = cid;
+    m_pendingCustomClientSecret = csec;
+    m_pendingCustomTokenPath = customGDriveTokenPathForClient(cid);
+    m_oauth->startCustomGDriveAuth(cid, csec, m_pendingCustomTokenPath);
+    return QString();
+}
+
+bool Backend::activatePendingCustomGDriveOAuth()
+{
+    if (m_pendingCustomClientId.isEmpty() || m_pendingCustomTokenPath.isEmpty())
+        return false;
+    QString expectedHash = computeGoogleClientHash(m_pendingCustomClientId);
+    if (!isGDriveTokenValidForHash(m_pendingCustomTokenPath, true, expectedHash))
+        return false;
+    if (!writeGDriveCustomCredentials(m_pendingCustomClientId, m_pendingCustomClientSecret))
+        return false;
+
+    m_gdriveOAuthMode = QStringLiteral("custom");
+    m_pendingCustomClientId.clear();
+    m_pendingCustomClientSecret.clear();
+    m_pendingCustomTokenPath.clear();
+    saveConfig();
+    refreshStatus();
+    return true;
+}
+
+void Backend::discardPendingCustomGDriveOAuth()
+{
+    if (!m_pendingCustomTokenPath.isEmpty()) {
+        // Only remove if this pending token is not the currently active custom client's token.
+        QString activeCid, activeSec;
+        QString activeCustomPath;
+        if (m_gdriveOAuthMode == "custom" && readGDriveCustomCredentials(activeCid, activeSec)) {
+            activeCustomPath = customGDriveTokenPathForClient(activeCid);
+        }
+        if (m_pendingCustomTokenPath != activeCustomPath) {
+            QFile::remove(m_pendingCustomTokenPath);
+        }
+    }
+    m_pendingCustomClientId.clear();
+    m_pendingCustomClientSecret.clear();
+    m_pendingCustomTokenPath.clear();
+}
+
+bool Backend::switchToDefaultGDriveOAuth()
+{
+    discardPendingCustomGDriveOAuth();
+    m_gdriveOAuthMode = QStringLiteral("default");
+    saveConfig();
+    refreshStatus();
+    return true;
+}
+
+bool Backend::clearCustomGDriveCredentials()
+{
+    if (m_gdriveOAuthMode == "custom") {
+        m_gdriveOAuthMode = QStringLiteral("default");
+        saveConfig();
+    }
+    discardPendingCustomGDriveOAuth();
+    QString cid, csec;
+    if (readGDriveCustomCredentials(cid, csec)) {
+        QFile::remove(customGDriveTokenPathForClient(cid));
+    }
+    QFile::remove(gdriveOAuthClientFilePath());
+    refreshStatus();
+    emit settingsChanged();
+    return true;
+}
+
+void Backend::startActiveGDriveAuth()
+{
+    if (!m_oauth) return;
+    if (m_gdriveOAuthMode == "custom") {
+        QString cid, csec;
+        if (!readGDriveCustomCredentials(cid, csec) || csec.isEmpty()) {
+            emit m_oauth->authFailed(QStringLiteral("gdrive"),
+                QStringLiteral("Custom Google OAuth credentials are missing or invalid. Configure them in Advanced Settings or switch back to Default OAuth."));
+            return;
+        }
+        m_pendingCustomClientId = cid;
+        m_pendingCustomClientSecret = csec;
+        m_pendingCustomTokenPath = customGDriveTokenPathForClient(cid);
+        m_oauth->startCustomGDriveAuth(cid, csec, m_pendingCustomTokenPath);
+        return;
+    }
+    QString tokenPath = m_providerPath.isEmpty() ? defaultTokenPath("gdrive") : m_providerPath;
+    m_oauth->startAuth("gdrive", tokenPath);
 }
 
 QString Backend::r2CredentialPath() const
@@ -2111,6 +2444,13 @@ QString Backend::activeProvider() const
 // provider's token_path, then convention filename. Mirrors the native side.
 QString Backend::resolveTokenPath(const QString &provider) const
 {
+    if (provider == "gdrive" && m_gdriveOAuthMode == "custom") {
+        QString cid, csec;
+        if (readGDriveCustomCredentials(cid, csec))
+            return customGDriveTokenPathForClient(cid);
+        return QString();
+    }
+
     const QString configPath = crConfigDir() + "/config.json";
     QFile f(configPath);
     if (f.open(QIODevice::ReadOnly)) {

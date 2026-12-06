@@ -489,6 +489,35 @@ static void EnsureInitialized() {
                     return std::string(reinterpret_cast<const char*>(data.data()), data.size());
                 return std::string();
             });
+        // Conditional pull: uses lightweight metadata revision check on Drive so idle
+        // polling skips full downloads when stats.json has not changed on any device.
+        StatsStore::SetCloudConditionalPull(
+            [](const std::string& knownVersion,
+               std::unordered_map<uint32_t, std::string>& out,
+               std::string& outVersion) -> StatsStore::CloudPullStatus {
+                uint32_t accountId = CloudIntercept::GetAccountId();
+                if (accountId == 0) return StatsStore::CloudPullStatus::Failed;
+                std::vector<uint8_t> data;
+                auto fetch = CloudStorage::FetchCloudMetadataIfModified(
+                    accountId, CloudIntercept::kAccountScopeAppId, "stats.json",
+                    knownVersion, data, outVersion);
+                if (fetch == CloudStorage::ConditionalMetadataFetch::Error)
+                    return StatsStore::CloudPullStatus::Failed;
+                if (fetch == CloudStorage::ConditionalMetadataFetch::NotModified)
+                    return StatsStore::CloudPullStatus::NotModified;
+                if (fetch == CloudStorage::ConditionalMetadataFetch::Missing || data.empty())
+                    return StatsStore::CloudPullStatus::Updated;
+                Json::Value root = Json::Parse(
+                    std::string(reinterpret_cast<const char*>(data.data()), data.size()));
+                if (root.type != Json::Type::Object)
+                    return StatsStore::CloudPullStatus::Updated;
+                for (const auto& [appIdStr, appVal] : root.objVal) {
+                    uint32_t appId = (uint32_t)strtoul(appIdStr.c_str(), nullptr, 10);
+                    if (appId == 0) continue;
+                    out[appId] = Json::Stringify(appVal);
+                }
+                return StatsStore::CloudPullStatus::Updated;
+            });
         // Track playtime/stats for namespace (lua) apps only -- real owned games
         // must never have their playtime recorded or synced.
         StatsHandlers::SetNamespacePredicate(
@@ -515,10 +544,11 @@ static void EnsureInitialized() {
             });
         }
 
-        // Re-pull cloud every 60s for cross-device playtime. Tracked thread (joined at shutdown).
+        // Re-pull cloud every 180s for cross-device playtime (uses lightweight
+        // conditional metadata check so unchanged blobs skip download). Tracked thread.
         g_cloudPollerThread = std::thread([] {
             for (;;) {
-                for (int i = 0; i < 60 && !g_shuttingDown.load(std::memory_order_acquire); ++i)
+                for (int i = 0; i < 180 && !g_shuttingDown.load(std::memory_order_acquire); ++i)
                     sleep(1);
                 if (g_shuttingDown.load(std::memory_order_acquire)) break;
                 // Pure playtime feature: skip the cloud pull + live push when off.

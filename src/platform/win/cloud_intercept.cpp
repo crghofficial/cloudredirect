@@ -4782,6 +4782,35 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
                 return std::string(reinterpret_cast<const char*>(data.data()), data.size());
             return std::string();
         });
+    // Conditional pull: uses lightweight metadata revision check on Drive so idle
+    // polling skips full downloads when stats.json has not changed on any device.
+    StatsStore::SetCloudConditionalPull(
+        [](const std::string& knownVersion,
+           std::unordered_map<uint32_t, std::string>& out,
+           std::string& outVersion) -> StatsStore::CloudPullStatus {
+            uint32_t accountId = GetAccountId();
+            if (accountId == 0) return StatsStore::CloudPullStatus::Failed;
+            std::vector<uint8_t> data;
+            auto fetch = CloudStorage::FetchCloudMetadataIfModified(
+                accountId, CloudIntercept::kAccountScopeAppId, "stats.json",
+                knownVersion, data, outVersion);
+            if (fetch == CloudStorage::ConditionalMetadataFetch::Error)
+                return StatsStore::CloudPullStatus::Failed;
+            if (fetch == CloudStorage::ConditionalMetadataFetch::NotModified)
+                return StatsStore::CloudPullStatus::NotModified;
+            if (fetch == CloudStorage::ConditionalMetadataFetch::Missing || data.empty())
+                return StatsStore::CloudPullStatus::Updated;
+            Json::Value root = Json::Parse(
+                std::string(reinterpret_cast<const char*>(data.data()), data.size()));
+            if (root.type != Json::Type::Object)
+                return StatsStore::CloudPullStatus::Updated;
+            for (const auto& [appIdStr, appVal] : root.objVal) {
+                uint32_t appId = (uint32_t)strtoul(appIdStr.c_str(), nullptr, 10);
+                if (appId == 0) continue;
+                out[appId] = Json::Stringify(appVal);
+            }
+            return StatsStore::CloudPullStatus::Updated;
+        });
     // Restrict all playtime/stats tracking to namespace/lua apps only -- real
     // owned games must never have their playtime recorded or synced.
     StatsHandlers::SetNamespacePredicate([](uint32_t appId) { return IsNamespaceApp(appId); });
@@ -4820,11 +4849,12 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
         }
     }
 
-    // Poll cloud for remote playtime advances; enqueue for net-thread to apply.
+    // Poll cloud every 180s for remote playtime advances (conditional check skips
+    // full download when unchanged); enqueue for net-thread to apply.
     {
         std::thread poller([] {
             for (;;) {
-                for (int i = 0; i < 60 && !g_shuttingDown.load(); ++i)
+                for (int i = 0; i < 180 && !g_shuttingDown.load(); ++i)
                     std::this_thread::sleep_for(std::chrono::seconds(1));
                 if (g_shuttingDown.load()) return;
                 // Pure playtime feature: skip the cloud pull + live push when off.

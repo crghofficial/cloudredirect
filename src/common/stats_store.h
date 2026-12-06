@@ -19,9 +19,16 @@ using CloudPushAllFn =
 using CloudPullLegacyFn = std::function<std::string(uint32_t appId)>;
 // Read one legacy Playtime/<appId>.bin for migration recovery.
 using CloudPullLegacyPlaytimeFn = std::function<std::string(uint32_t appId)>;
+enum class CloudPullStatus { Updated, NotModified, Failed };
+using CloudPullIfModifiedFn = std::function<CloudPullStatus(
+    const std::string& knownVersion,
+    std::unordered_map<uint32_t, std::string>& out,
+    std::string& outVersion)>;
 void SetCloudProvider(CloudPullAllFn pullAll, CloudPushAllFn pushAll,
                       CloudPullLegacyFn pullLegacy = nullptr,
                       CloudPullLegacyPlaytimeFn pullLegacyPlaytime = nullptr);
+// Optional conditional pull: avoids downloading/re-parsing unchanged stats.json.
+void SetCloudConditionalPull(CloudPullIfModifiedFn pullIfModified);
 
 // Merge strategies for stat values (mirrors Steam's resolution_method + type_int).
 enum class StatMerge : uint8_t {

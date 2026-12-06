@@ -12,6 +12,7 @@ class ICloudProvider {
 public:
     enum class ExistsStatus { Missing, Exists, Error };
     enum class DownloadStatus { Ok, Missing, Error };
+    enum class ConditionalDownloadStatus { Ok, NotModified, Missing, Error };
 
     virtual ~ICloudProvider() = default;
 
@@ -53,6 +54,22 @@ public:
         return CheckExists(path) == ExistsStatus::Missing
             ? DownloadStatus::Missing
             : DownloadStatus::Error;
+    }
+
+    // Downloads path only when its remote version differs from knownVersion.
+    // On Ok, populates outData and outVersion (opaque provider revision token).
+    // Default implementation always downloads for full compatibility with providers
+    // that do not expose cheap revision metadata.
+    virtual ConditionalDownloadStatus DownloadIfModified(
+        const std::string& path,
+        const std::string& /*knownVersion*/,
+        std::vector<uint8_t>& outData,
+        std::string& outVersion) {
+        outVersion.clear();
+        auto st = DownloadWithStatus(path, outData);
+        if (st == DownloadStatus::Ok) return ConditionalDownloadStatus::Ok;
+        if (st == DownloadStatus::Missing) return ConditionalDownloadStatus::Missing;
+        return ConditionalDownloadStatus::Error;
     }
 
     virtual bool Remove(const std::string& path) = 0;

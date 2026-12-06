@@ -41,6 +41,7 @@ static std::unordered_map<uint32_t, bool> g_dirty;
 // Cloud-backing provider (installed by the platform layer; see SetCloudProvider).
 // Account-wide blob: one network read for every app, not one per app.
 static CloudPullAllFn g_cloudPullAll;
+static CloudPullIfModifiedFn g_cloudPullIfModified;
 static CloudPushAllFn g_cloudPushAll;
 // Reads a single legacy per-app stats blob, for one-time migration into the
 // consolidated account blob. May be null on platforms that never wrote per-app.
@@ -50,6 +51,8 @@ static CloudPullLegacyPlaytimeFn g_cloudPullLegacyPlaytime;
 
 // Cached account blob (appId -> stats JSON). Guarded by g_mutex.
 static std::unordered_map<uint32_t, std::string> g_cloudBlobByApp;
+// Last observed provider revision token for stats.json. Guarded by g_mutex.
+static std::string g_cloudBlobVersion;
 // Apps already merged with account blob this fetch cycle. g_mutex.
 static std::unordered_set<uint32_t> g_cloudBlobMerged;
 // True when the account blob needs re-upload. g_mutex.
@@ -112,19 +115,41 @@ void SetCloudProvider(CloudPullAllFn pullAll, CloudPushAllFn pushAll,
     g_cloudPullLegacyPlaytime = std::move(pullLegacyPlaytime);
 }
 
+void SetCloudConditionalPull(CloudPullIfModifiedFn pullIfModified) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_cloudPullIfModified = std::move(pullIfModified);
+    g_cloudBlobVersion.clear();
+}
+
 // Pull account blob into g_cloudBlobByApp. Caller must NOT hold g_mutex.
-static bool RefreshCloudBlobCache() {
+static bool RefreshCloudBlobCache(bool* outNotModified = nullptr) {
+    if (outNotModified) *outNotModified = false;
     CloudPullAllFn pull;
+    CloudPullIfModifiedFn pullIfMod;
+    std::string knownVersion;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         pull = g_cloudPullAll;
+        pullIfMod = g_cloudPullIfModified;
+        knownVersion = g_cloudBlobVersion;
     }
-    if (!pull) return false;
 
     std::unordered_map<uint32_t, std::string> fetched;
-    if (!pull(fetched)) return false;
+    std::string newVersion;
+    if (pullIfMod) {
+        auto st = pullIfMod(knownVersion, fetched, newVersion);
+        if (st == CloudPullStatus::Failed) return false;
+        if (st == CloudPullStatus::NotModified) {
+            if (outNotModified) *outNotModified = true;
+            return true;
+        }
+    } else {
+        if (!pull) return false;
+        if (!pull(fetched)) return false;
+    }
 
     std::lock_guard<std::mutex> lock(g_mutex);
+    g_cloudBlobVersion = std::move(newVersion);
     if (g_isNamespaceApp) {
         size_t before = fetched.size();
         for (auto it = fetched.begin(); it != fetched.end(); ) {
@@ -690,6 +715,7 @@ bool ResetForAccountSwitch(uint32_t newAccountId) {
     g_cache.clear();
     g_importAttempted.clear();
     g_cloudBlobByApp.clear();
+    g_cloudBlobVersion.clear();
     g_cloudBlobMerged.clear();
     g_dirty.clear();
     g_activeSessions.clear();
@@ -711,6 +737,7 @@ void ResetForTesting() {
     g_cache.clear();
     g_importAttempted.clear();
     g_cloudBlobByApp.clear();
+    g_cloudBlobVersion.clear();
     g_cloudBlobMerged.clear();
     g_dirty.clear();
     g_activeSessions.clear();
@@ -2133,8 +2160,9 @@ void MarkCloudBlobDirty() {
 
 std::vector<uint32_t> RefreshFromCloud(const std::vector<uint32_t>& appIds) {
     std::vector<uint32_t> changed;
-    // One network read for the whole account, then iterate from the cache.
-    if (!RefreshCloudBlobCache()) return changed;
+    // One conditional check/read for the whole account; skip merge if unchanged.
+    bool notModified = false;
+    if (!RefreshCloudBlobCache(&notModified) || notModified) return changed;
     for (uint32_t appId : appIds) {
         if (appId == 0) continue;
 

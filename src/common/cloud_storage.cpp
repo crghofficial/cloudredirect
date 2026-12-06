@@ -674,6 +674,40 @@ MetadataFetch FetchCloudMetadataStatus(uint32_t accountId, uint32_t appId,
     return MetadataFetch::Error;
 }
 
+ConditionalMetadataFetch FetchCloudMetadataIfModified(uint32_t accountId, uint32_t appId,
+                                                      const char* canonicalName,
+                                                      const std::string& knownVersion,
+                                                      std::vector<uint8_t>& outData,
+                                                      std::string& outVersion) {
+    outData.clear();
+    outVersion.clear();
+    if (!g_provider || !g_provider->IsAuthenticated())
+        return ConditionalMetadataFetch::Error;
+
+    std::string canonicalPath = CloudMetadataPath(accountId, appId, canonicalName);
+    const bool cacheableMissing =
+        std::string_view(canonicalName) != kCNFilename &&
+        std::string_view(canonicalName) != kManifestFilename;
+
+    if (cacheableMissing && knownVersion.empty() && IsKnownMissingMetadataPath(canonicalPath))
+        return ConditionalMetadataFetch::Missing;
+
+    auto status = g_provider->DownloadIfModified(canonicalPath, knownVersion, outData, outVersion);
+    if (status == ICloudProvider::ConditionalDownloadStatus::Ok) {
+        ClearMissingMetadataPath(canonicalPath);
+        return ConditionalMetadataFetch::Ok;
+    }
+    if (status == ICloudProvider::ConditionalDownloadStatus::NotModified) {
+        ClearMissingMetadataPath(canonicalPath);
+        return ConditionalMetadataFetch::NotModified;
+    }
+    if (status == ICloudProvider::ConditionalDownloadStatus::Missing) {
+        if (cacheableMissing) MarkMissingMetadataPath(canonicalPath);
+        return ConditionalMetadataFetch::Missing;
+    }
+    return ConditionalMetadataFetch::Error;
+}
+
 bool DownloadLegacyPlaytimeBlob(uint32_t accountId, uint32_t appId,
                                 std::vector<uint8_t>& outData) {
     outData.clear();
@@ -1307,11 +1341,14 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
         // the local manifest is a cache and goes stale before a download. Priority:
         // cloud state -> local manifest (offline) -> caller's expectedShaHex.
         std::string shaHex;
+        bool shaAuthoritativeFromCloud = false;
         auto cloud = FetchCloudStateForServe(accountId, appId);
         if (cloud.status == StateFetchStatus::Ok) {
             auto cit = cloud.state.files.find(filename);
-            if (cit != cloud.state.files.end() && !cit->second.sha.empty())
+            if (cit != cloud.state.files.end() && !cit->second.sha.empty()) {
                 shaHex = ShaToHex(cit->second.sha);
+                shaAuthoritativeFromCloud = true;
+            }
         }
         if (shaHex.empty()) {
             // Cloud state unavailable -> fall back to the local manifest cache.
@@ -1328,12 +1365,15 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
             LOG("[CloudStorage] RetrieveBlob: using caller expectedShaHex for %s", filename.c_str());
         }
 
-        // Cache-first: caller supplied cloud-authoritative SHA (from FetchCloudState).
-        // If local blob matches, skip network entirely.
-        if (!expectedShaHex.empty() && expectedShaHex == shaHex) {
+        // Cache-first: when we have a cloud-authoritative SHA (either from
+        // FetchCloudStateForServe above or supplied by the caller), skip the
+        // network download if the local cached blob matches that exact SHA-1.
+        bool canUseCacheFirst = !shaHex.empty() &&
+            (shaAuthoritativeFromCloud || (!expectedShaHex.empty() && expectedShaHex == shaHex));
+        if (canUseCacheFirst) {
             std::vector<uint8_t> cached;
             if (TryReadCachedBlob(localPath, filename, cached) &&
-                ShaToHex(FileUtil::SHA1(cached.data(), cached.size())) == expectedShaHex) {
+                ShaToHex(FileUtil::SHA1(cached.data(), cached.size())) == shaHex) {
                 LOG("[CloudStorage] RetrieveBlob: cache hit (cloud SHA match): %s (%zu bytes)",
                     filename.c_str(), cached.size());
                 if (found) *found = true;

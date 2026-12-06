@@ -19,6 +19,11 @@ public:
     bool Download(const std::string& path, std::vector<uint8_t>& outData) override;
     DownloadStatus DownloadWithStatus(const std::string& path,
                                       std::vector<uint8_t>& outData) override;
+    ConditionalDownloadStatus DownloadIfModified(
+        const std::string& path,
+        const std::string& knownVersion,
+        std::vector<uint8_t>& outData,
+        std::string& outVersion) override;
     bool Remove(const std::string& path) override;
     ExistsStatus CheckExists(const std::string& path) override;
     std::vector<FileInfo> List(const std::string& prefix) override;
@@ -88,7 +93,8 @@ private:
     std::string GetAccountFolder(uint32_t accountId);
     std::string GetAppFolder(uint32_t accountId, uint32_t appId);
     LookupStatus ResolveSubfolders(const std::string& parentId, const std::string& relDir,
-                                   std::string* outId, bool create);
+                                   std::string* outId, bool create,
+                                   bool* outCreatedAny = nullptr);
 
     // File operations
     struct DriveFileInfo {
@@ -119,7 +125,11 @@ private:
     DownloadStatus DownloadFileByIdStatus(const std::string& fileId,
                                           std::vector<uint8_t>& outData);
     LookupStatus FindFileInFolderStatus(const std::string& name, const std::string& folderId,
-                                        std::string* outId = nullptr);
+                                        std::string* outId = nullptr,
+                                        std::string* outVersion = nullptr);
+    LookupStatus FetchFileMetaVersion(const std::string& fileId,
+                                      std::string& outVersion,
+                                      bool& outTrashed);
     DuplicateFileIdsResult FindDuplicateFileIdsInFolder(const std::string& name,
                                                         const std::string& folderId);
     std::string FindFileInFolder(const std::string& name, const std::string& folderId);
@@ -138,6 +148,6 @@ private:
     bool DeleteById(const std::string& fileId);
     LookupStatus ResolvePath(uint32_t accountId, uint32_t appId, const std::string& filename,
                              std::string& outParentId, std::string& outLeafName,
-                             bool create);
+                             bool create, bool* outCreatedParent = nullptr);
     bool DoDriveDelete(uint32_t accountId, uint32_t appId, const std::string& filename);
 };

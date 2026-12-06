@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -1627,6 +1628,480 @@ void TestS3AndR2BehavioralCompatibility() {
         "\"bucket\":\"cr-r2-saves\"}");
 }
 
+// ── Custom Google OAuth Regression Tests ────────────────────────────────────
+
+void TestCustomOAuthValidationAndJsonParsing() {
+    const std::string validCid = "123456789012-abcDEF_0123-xyz.apps.googleusercontent.com";
+    EXPECT_TRUE(GoogleDriveProvider::ValidateCustomClientId(validCid),
+                "valid Desktop OAuth client_id accepted");
+    EXPECT_TRUE(!GoogleDriveProvider::ValidateCustomClientId(""),
+                "empty client_id rejected");
+    EXPECT_TRUE(!GoogleDriveProvider::ValidateCustomClientId("not-a-google-id.example.com"),
+                "non-google suffix rejected");
+    EXPECT_TRUE(!GoogleDriveProvider::ValidateCustomClientId(".apps.googleusercontent.com"),
+                "empty prefix before suffix rejected");
+    EXPECT_TRUE(!GoogleDriveProvider::ValidateCustomClientId("12345 bad.apps.googleusercontent.com"),
+                "whitespace in client_id rejected");
+    EXPECT_TRUE(!GoogleDriveProvider::ValidateCustomClientId("12345\n.apps.googleusercontent.com"),
+                "newline in client_id rejected");
+
+    const std::string hashA = GoogleDriveProvider::ComputeOAuthClientHash(validCid);
+    const std::string hashA2 = GoogleDriveProvider::ComputeOAuthClientHash(validCid);
+    const std::string hashDef = GoogleDriveProvider::ComputeOAuthClientHash(GoogleDriveProvider::DefaultClientId());
+    EXPECT_EQ(hashA.size(), (size_t)16, "OAuth client hash must be 16 lowercase hex chars");
+    EXPECT_EQ(hashA, hashA2, "OAuth client hash must be deterministic");
+    EXPECT_TRUE(hashA != hashDef, "custom client hash must differ from default client hash");
+
+    const std::string masked = GoogleDriveProvider::MaskClientIdForLog(validCid);
+    EXPECT_TRUE(masked.find("abcDEF_0123") == std::string::npos,
+                "masked client_id must hide middle characters");
+    EXPECT_TRUE(masked.find("...") != std::string::npos && masked.size() < validCid.size(),
+                "masked client_id is shortened with ellipsis");
+
+    // Google Cloud Desktop ("installed") JSON
+    std::string cid, csec;
+    const std::string installedJson =
+        "{\"installed\":{\"client_id\":\"99887766-desktop123.apps.googleusercontent.com\","
+        "\"client_secret\":\"GOCSPX-secret-desktop\",\"auth_uri\":\"https://accounts.google.com/o/oauth2/auth\"}}";
+    EXPECT_TRUE(GoogleDriveProvider::ParseGoogleOAuthJson(installedJson, cid, csec),
+                "installed Google OAuth JSON parsed");
+    EXPECT_EQ(cid, "99887766-desktop123.apps.googleusercontent.com", "installed client_id extracted");
+    EXPECT_EQ(csec, "GOCSPX-secret-desktop", "installed client_secret extracted");
+
+    // Google Cloud Web ("web") JSON
+    const std::string webJson =
+        "{\"web\":{\"client_id\":\"55443322-webapp456.apps.googleusercontent.com\","
+        "\"client_secret\":\"GOCSPX-secret-web\"}}";
+    EXPECT_TRUE(GoogleDriveProvider::ParseGoogleOAuthJson(webJson, cid, csec),
+                "web Google OAuth JSON parsed");
+    EXPECT_EQ(cid, "55443322-webapp456.apps.googleusercontent.com", "web client_id extracted");
+
+    // Plain object JSON (saved by CloudRedirect in gdrive_oauth_client.json)
+    const std::string plainJson =
+        "{\"client_id\":\"11223344-plain789.apps.googleusercontent.com\",\"client_secret\":\"GOCSPX-plain\"}";
+    EXPECT_TRUE(GoogleDriveProvider::ParseGoogleOAuthJson(plainJson, cid, csec),
+                "plain OAuth JSON parsed");
+    EXPECT_EQ(cid, "11223344-plain789.apps.googleusercontent.com", "plain client_id extracted");
+
+    // Invalid JSON inputs
+    EXPECT_TRUE(!GoogleDriveProvider::ParseGoogleOAuthJson("{not json", cid, csec),
+                "malformed JSON rejected");
+    EXPECT_TRUE(!GoogleDriveProvider::ParseGoogleOAuthJson("{\"installed\":{\"client_id\":\"bad\"}}", cid, csec),
+                "invalid client_id inside installed JSON rejected");
+    EXPECT_TRUE(!GoogleDriveProvider::ParseGoogleOAuthJson("{\"installed\":{\"client_secret\":\"only\"}}", cid, csec),
+                "missing client_id rejected");
+}
+
+void TestCustomOAuthConfigResolutionAndFailClosed() {
+    auto tmpDir = std::filesystem::temp_directory_path() / "cr_custom_oauth_cfg_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+
+    const std::string cfgDir = tmpDir.string();
+    const std::string cfgPath = (tmpDir / "config.json").string();
+    const std::string credPath = (tmpDir / "gdrive_oauth_client.json").string();
+    auto writeText = [](const std::string& p, const std::string& s) {
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        f.write(s.data(), (std::streamsize)s.size());
+    };
+
+    // 1. Upgrade compatibility: legacy config.json with no gdrive_oauth_mode -> default OAuth.
+    const std::string legacyCfg = "{\"provider\":\"gdrive\"}";
+    writeText(cfgPath, legacyCfg);
+    GoogleDriveProvider::OAuthClientConfig oauthCfg;
+    std::string err;
+    EXPECT_TRUE(GoogleDriveProvider::LoadActiveOAuthConfig(cfgDir, "", nullptr, oauthCfg, &err),
+                "legacy config without gdrive_oauth_mode loads default OAuth");
+    EXPECT_TRUE(!oauthCfg.isCustom, "legacy config uses default mode");
+    EXPECT_EQ(oauthCfg.clientId, GoogleDriveProvider::DefaultClientId(), "legacy config uses default client ID");
+
+    std::string resolvedDefault = ResolveProviderTokenPath(cfgDir, legacyCfg, "gdrive");
+    EXPECT_TRUE(resolvedDefault.find("tokens_gdrive.json") != std::string::npos ||
+                resolvedDefault.find("google_tokens.json") != std::string::npos,
+                "default mode resolves default token filename");
+
+    // 2. Fail closed when gdrive_oauth_mode == "custom" but gdrive_oauth_client.json is missing.
+    const std::string customCfg = "{\"provider\":\"gdrive\",\"gdrive_oauth_mode\":\"custom\"}";
+    writeText(cfgPath, customCfg);
+    EXPECT_TRUE(!GoogleDriveProvider::LoadActiveOAuthConfig(cfgDir, "", nullptr, oauthCfg, &err),
+                "custom mode without credentials file must fail closed");
+    EXPECT_EQ(ResolveProviderTokenPath(cfgDir, customCfg, "gdrive"), "",
+              "ResolveProviderTokenPath must fail closed (never fall back to default token) when custom creds missing");
+
+    // 3. Fail closed when gdrive_oauth_client.json is corrupted/invalid.
+    writeText(credPath, "{\"client_id\":\"bad-id\",\"client_secret\":\"x\"}");
+    EXPECT_TRUE(!GoogleDriveProvider::LoadActiveOAuthConfig(cfgDir, "", nullptr, oauthCfg, &err),
+                "custom mode with invalid client_id must fail closed");
+    EXPECT_EQ(ResolveProviderTokenPath(cfgDir, customCfg, "gdrive"), "",
+              "ResolveProviderTokenPath fails closed on invalid custom credentials");
+
+    // 4. Fail closed on unknown gdrive_oauth_mode.
+    const std::string mysteryCfg = "{\"provider\":\"gdrive\",\"gdrive_oauth_mode\":\"mystery\"}";
+    writeText(cfgPath, mysteryCfg);
+    EXPECT_TRUE(!GoogleDriveProvider::LoadActiveOAuthConfig(cfgDir, "", nullptr, oauthCfg, &err),
+                "unknown gdrive_oauth_mode must fail closed");
+
+    // 5. Valid custom credentials resolve isolated token path with client hash8.
+    const std::string customCid = "777777777777-mycustomapp.apps.googleusercontent.com";
+    const std::string customHash8 = GoogleDriveProvider::ComputeOAuthClientHash(customCid).substr(0, 8);
+    writeText(cfgPath, customCfg);
+    writeText(credPath, "{\"client_id\":\"" + customCid + "\",\"client_secret\":\"GOCSPX-custom-sec\"}");
+    EXPECT_TRUE(GoogleDriveProvider::LoadActiveOAuthConfig(cfgDir, "", nullptr, oauthCfg, &err),
+                "valid custom credentials load cleanly");
+    EXPECT_TRUE(oauthCfg.isCustom, "custom flag set");
+    EXPECT_EQ(oauthCfg.clientId, customCid, "custom client_id loaded");
+    EXPECT_EQ(oauthCfg.clientSecret, "GOCSPX-custom-sec", "custom client_secret loaded");
+
+    std::string resolvedCustom = ResolveProviderTokenPath(cfgDir, customCfg, "gdrive");
+    EXPECT_TRUE(resolvedCustom.find("custom_" + customHash8 + ".json") != std::string::npos,
+                "custom mode resolves isolated token file with client hash8 (got " + resolvedCustom + ")");
+    EXPECT_TRUE(resolvedCustom != resolvedDefault,
+                "custom token path must differ from default token path");
+
+    // 6. Safe rollback to default mode immediately restores default token path.
+    const std::string defaultCfg = "{\"provider\":\"gdrive\",\"gdrive_oauth_mode\":\"default\"}";
+    writeText(cfgPath, defaultCfg);
+    EXPECT_TRUE(GoogleDriveProvider::LoadActiveOAuthConfig(cfgDir, "", nullptr, oauthCfg, &err),
+                "rollback to default mode succeeds");
+    EXPECT_TRUE(!oauthCfg.isCustom, "rollback restores default mode");
+    EXPECT_EQ(ResolveProviderTokenPath(cfgDir, defaultCfg, "gdrive"), resolvedDefault,
+              "rollback restores default token path cleanly");
+
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
+void TestCustomOAuthTokenBindingAndRefresh() {
+    class RefreshCaptureTransport : public IHttpTransport {
+    public:
+        std::string lastRefreshHost;
+        std::string lastRefreshPath;
+        std::string lastRefreshBody;
+        int refreshCount = 0;
+        bool failRefresh = false;
+
+        bool Init() override { m_ready = true; return true; }
+        void Shutdown() override { m_ready = false; }
+        bool IsReady() const override { return m_ready; }
+        HttpUtil::HttpResp Request(const char* method, const char* host,
+                                   const std::string& path,
+                                   const std::string& body,
+                                   const std::vector<std::string>&) override {
+            HttpUtil::HttpResp r;
+            if (std::string(method) == "POST" && std::string(host) == "oauth2.googleapis.com") {
+                refreshCount++;
+                lastRefreshHost = host;
+                lastRefreshPath = path;
+                lastRefreshBody = body;
+                if (failRefresh) {
+                    r.status = 400;
+                    r.body = "{\"error\":\"invalid_client\"}";
+                } else {
+                    r.status = 200;
+                    r.body = "{\"access_token\":\"fresh_custom_access\",\"expires_in\":3600}";
+                }
+                return r;
+            }
+            r.status = 200;
+            r.body = "{\"files\":[]}";
+            return r;
+        }
+        HttpUtil::HttpResp RequestUrl(const char*, const std::string&, const std::string&,
+                                      const std::vector<std::string>&) override { return {}; }
+        HttpUtil::HttpResp AuthenticatedGetWithRedirect(const std::string&, const std::string&,
+                                                        const std::string&) override { return {}; }
+    private:
+        bool m_ready = false;
+    };
+
+    class InMemoryTokenStore : public ITokenStore {
+    public:
+        explicit InMemoryTokenStore(std::string initial) : m_data(std::move(initial)) {}
+        std::string Read(const std::string&) override { return m_data; }
+        bool Write(const std::string&, const std::string& content) override {
+            m_data = content;
+            writeCount++;
+            return true;
+        }
+        bool IsEncryptionAvailable() const override { return true; }
+        std::string m_data;
+        int writeCount = 0;
+    };
+
+    const std::string cidA = "111111111111-clienta.apps.googleusercontent.com";
+    const std::string secA = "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n";
+    const std::string hashA = GoogleDriveProvider::ComputeOAuthClientHash(cidA);
+    const std::string cidB = "222222222222-clientb.apps.googleusercontent.com";
+    const std::string secB = "GOCSPX-secret-B";
+
+    // 1. Default mode accepts legacy token without oauth_client_hash (upgrade compatibility).
+    {
+        auto p = std::make_unique<GoogleDriveProvider>();
+        p->SetOAuthClientForTesting(false, "", "");
+        auto* transport = new RefreshCaptureTransport();
+        auto* store = new InMemoryTokenStore(
+            "{\"access_token\":\"old_tok\",\"refresh_token\":\"def_ref\",\"expires_at\":4102444800}");
+        EXPECT_TRUE(p->InitForTesting(std::unique_ptr<IHttpTransport>(transport),
+                                      std::unique_ptr<ITokenStore>(store)),
+                    "default mode accepts legacy token without oauth_client_hash");
+        EXPECT_EQ(p->StorageScopeKey(), "gdrive:default", "default scope key");
+        p->Shutdown();
+    }
+
+    // 2. Default mode REJECTS a token bound to a custom client.
+    {
+        auto p = std::make_unique<GoogleDriveProvider>();
+        p->SetOAuthClientForTesting(false, "", "");
+        auto* transport = new RefreshCaptureTransport();
+        auto* store = new InMemoryTokenStore(
+            "{\"access_token\":\"tok\",\"refresh_token\":\"cust_ref\",\"expires_at\":4102444800,"
+            "\"oauth_client_hash\":\"" + hashA + "\"}");
+        EXPECT_TRUE(p->InitForTesting(std::unique_ptr<IHttpTransport>(transport),
+                                      std::unique_ptr<ITokenStore>(store)),
+                    "default mode transport initializes");
+        EXPECT_TRUE(!p->IsAuthenticated(),
+                    "default mode must reject custom-bound token (unauthenticated)");
+        std::vector<uint8_t> out;
+        EXPECT_TRUE(p->DownloadWithStatus("777/100/state.cloudredirect", out) ==
+                        ICloudProvider::DownloadStatus::Error,
+                    "default mode refuses API calls with rejected custom-bound token");
+        EXPECT_EQ(transport->refreshCount, 0, "rejected custom-bound token must never trigger refresh");
+        p->Shutdown();
+    }
+
+    // 3. Custom mode REJECTS a legacy default token (missing oauth_client_hash).
+    {
+        auto p = std::make_unique<GoogleDriveProvider>();
+        p->SetOAuthClientForTesting(true, cidA, secA);
+        auto* transport = new RefreshCaptureTransport();
+        auto* store = new InMemoryTokenStore(
+            "{\"access_token\":\"tok\",\"refresh_token\":\"def_ref\",\"expires_at\":4102444800}");
+        EXPECT_TRUE(p->InitForTesting(std::unique_ptr<IHttpTransport>(transport),
+                                      std::unique_ptr<ITokenStore>(store)),
+                    "custom mode transport initializes");
+        EXPECT_TRUE(!p->IsAuthenticated(),
+                    "custom mode must reject unbound legacy token (unauthenticated)");
+        EXPECT_EQ(transport->refreshCount, 0, "rejected legacy token must never trigger custom refresh");
+        p->Shutdown();
+    }
+
+    // 4. Custom client B REJECTS a token bound to custom client A.
+    {
+        auto p = std::make_unique<GoogleDriveProvider>();
+        p->SetOAuthClientForTesting(true, cidB, secB);
+        auto* transport = new RefreshCaptureTransport();
+        auto* store = new InMemoryTokenStore(
+            "{\"access_token\":\"tok\",\"refresh_token\":\"ref_a\",\"expires_at\":4102444800,"
+            "\"oauth_client_hash\":\"" + hashA + "\"}");
+        EXPECT_TRUE(p->InitForTesting(std::unique_ptr<IHttpTransport>(transport),
+                                      std::unique_ptr<ITokenStore>(store)),
+                    "custom client B transport initializes");
+        EXPECT_TRUE(!p->IsAuthenticated(),
+                    "custom client B must reject token bound to custom client A");
+        EXPECT_EQ(transport->refreshCount, 0, "mismatched custom token must never trigger refresh");
+        p->Shutdown();
+    }
+
+    // 5. Custom client A refreshes an expired token using its OWN client_id & client_secret,
+    //    preserves oauth_client_hash on SaveTokens, and NEVER writes client_secret into token JSON.
+    {
+        auto p = std::make_unique<GoogleDriveProvider>();
+        p->SetOAuthClientForTesting(true, cidA, secA);
+        auto* transport = new RefreshCaptureTransport();
+        auto* store = new InMemoryTokenStore(
+            "{\"access_token\":\"expired_tok\",\"refresh_token\":\"ref_a\",\"expires_at\":1,"
+            "\"oauth_client_hash\":\"" + hashA + "\"}");
+        EXPECT_TRUE(p->InitForTesting(std::unique_ptr<IHttpTransport>(transport),
+                                      std::unique_ptr<ITokenStore>(store)),
+                    "custom client A loads expired matching token");
+        EXPECT_EQ(p->StorageScopeKey(), "gdrive:custom:" + hashA.substr(0, 8), "custom scope key includes client hash8");
+
+        // Trigger a Drive API request so EnsureToken() refreshes the expired access token.
+        std::vector<uint8_t> out;
+        p->DownloadWithStatus("777/100/state.cloudredirect", out);
+
+        EXPECT_EQ(transport->refreshCount, 1, "expired custom token triggered one refresh");
+        EXPECT_TRUE(transport->lastRefreshBody.find("client_id=" + cidA) != std::string::npos,
+                    "refresh request sends custom client_id");
+        EXPECT_TRUE(transport->lastRefreshBody.find("client_secret=" + secA) != std::string::npos,
+                    "refresh request sends custom client_secret");
+        EXPECT_TRUE(transport->lastRefreshBody.find(GoogleDriveProvider::DefaultClientId()) == std::string::npos,
+                    "refresh request must never include default client_id");
+        EXPECT_TRUE(store->writeCount >= 1, "refreshed token persisted");
+        EXPECT_TRUE(store->m_data.find("\"oauth_client_hash\":\"" + hashA + "\"") != std::string::npos ||
+                    store->m_data.find("\"oauth_client_hash\": \"" + hashA + "\"") != std::string::npos,
+                    "saved token preserves oauth_client_hash");
+        EXPECT_TRUE(store->m_data.find(secA) == std::string::npos,
+                    "saved token file must never contain client_secret");
+        p->Shutdown();
+    }
+
+    // 6. Failed custom refresh must not corrupt or overwrite the stored token.
+    {
+        auto p = std::make_unique<GoogleDriveProvider>();
+        p->SetOAuthClientForTesting(true, cidA, "wrong_secret");
+        auto* transport = new RefreshCaptureTransport();
+        transport->failRefresh = true;
+        const std::string origTok =
+            "{\"access_token\":\"expired_tok\",\"refresh_token\":\"ref_a\",\"expires_at\":1,"
+            "\"oauth_client_hash\":\"" + hashA + "\"}";
+        auto* store = new InMemoryTokenStore(origTok);
+        EXPECT_TRUE(p->InitForTesting(std::unique_ptr<IHttpTransport>(transport),
+                                      std::unique_ptr<ITokenStore>(store)),
+                    "provider initializes with matching token before refresh attempt");
+        std::vector<uint8_t> out;
+        EXPECT_TRUE(p->DownloadWithStatus("777/100/state.cloudredirect", out) ==
+                        ICloudProvider::DownloadStatus::Error,
+                    "request fails with Error when custom refresh fails");
+        EXPECT_EQ(store->writeCount, 0, "failed refresh must not overwrite stored token");
+        EXPECT_EQ(store->m_data, origTok, "stored token remains intact after failed refresh");
+        p->Shutdown();
+    }
+}
+
+void TestCustomOAuthCacheAndMigrationScopeIsolation() {
+    auto tmpDir = std::filesystem::temp_directory_path() / "cr_custom_oauth_iso_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+
+    // Two completely separate Drive views (simulating drive.file isolation between default & custom apps
+    // for the EXACT SAME Google account refresh token!).
+    MockDriveServer srvDefault;
+    srvDefault.seedFile({"CloudRedirect", "777", "5000"}, "state.cloudredirect", "default_app_save");
+    MockDriveServer srvCustomA;
+    srvCustomA.seedFile({"CloudRedirect", "777", "5000"}, "state.cloudredirect", "custom_a_save");
+
+    const std::string cidA = "333333333333-alpha.apps.googleusercontent.com";
+    const std::string hashA = GoogleDriveProvider::ComputeOAuthClientHash(cidA);
+    const std::string hashA8 = hashA.substr(0, 8);
+    const std::string defTokPath = (tmpDir / "tokens_gdrive.json").string();
+    const std::string custTokPath = (tmpDir / ("tokens_gdrive_custom_" + hashA8 + ".json")).string();
+
+    class BoundMockTokenStore : public ITokenStore {
+    public:
+        BoundMockTokenStore(std::string refreshTok, std::string clientHash)
+            : m_refresh(std::move(refreshTok)), m_hash(std::move(clientHash)) {}
+        std::string Read(const std::string&) override {
+            if (m_hash.empty()) {
+                return "{\"access_token\":\"tok\",\"refresh_token\":\"" + m_refresh + "\",\"expires_at\":4102444800}";
+            }
+            return "{\"access_token\":\"tok\",\"refresh_token\":\"" + m_refresh +
+                   "\",\"expires_at\":4102444800,\"oauth_client_hash\":\"" + m_hash + "\"}";
+        }
+        bool Write(const std::string&, const std::string&) override { return true; }
+        bool IsEncryptionAvailable() const override { return true; }
+    private:
+        std::string m_refresh;
+        std::string m_hash;
+    };
+
+    // 1. Default OAuth populates gdrive_folder_cache.json
+    {
+        auto pDef = std::make_unique<GoogleDriveProvider>();
+        pDef->SetOAuthClientForTesting(false, "", "");
+        pDef->InitForTesting(std::make_unique<MockTransport>(&srvDefault),
+                             std::make_unique<BoundMockTokenStore>("same_google_refresh_token", ""),
+                             defTokPath);
+        pDef->SetTimingForTesting(0, 0);
+        std::vector<uint8_t> out;
+        EXPECT_TRUE(pDef->DownloadWithStatus("777/5000/state.cloudredirect", out) ==
+                        ICloudProvider::DownloadStatus::Ok,
+                    "default OAuth downloads default save");
+        EXPECT_EQ(std::string(out.begin(), out.end()), "default_app_save", "default save content matches");
+        pDef->Shutdown();
+    }
+    EXPECT_TRUE(std::filesystem::exists(tmpDir / "gdrive_folder_cache.json"),
+                "default OAuth writes gdrive_folder_cache.json");
+
+    // 2. Custom OAuth A with the EXACT SAME refresh_token uses its OWN folder cache file & resolves cleanly!
+    {
+        auto pCust = std::make_unique<GoogleDriveProvider>();
+        pCust->SetOAuthClientForTesting(true, cidA, "GOCSPX-alpha");
+        pCust->InitForTesting(std::make_unique<MockTransport>(&srvCustomA),
+                              std::make_unique<BoundMockTokenStore>("same_google_refresh_token", hashA),
+                              custTokPath);
+        pCust->SetTimingForTesting(0, 0);
+        std::vector<uint8_t> out;
+        EXPECT_TRUE(pCust->DownloadWithStatus("777/5000/state.cloudredirect", out) ==
+                        ICloudProvider::DownloadStatus::Ok,
+                    "custom OAuth A downloads custom A save without reusing default folder cache");
+        EXPECT_EQ(std::string(out.begin(), out.end()), "custom_a_save", "custom A save content matches");
+        pCust->Shutdown();
+    }
+    EXPECT_TRUE(std::filesystem::exists(tmpDir / ("gdrive_folder_cache_custom_" + hashA8 + ".json")),
+                "custom OAuth A writes isolated gdrive_folder_cache_custom_<hash8>.json");
+
+    // 3. Even if someone manually copies default's folder cache over custom A's cache file,
+    //    CurrentAccountSignature (which hashes client_id + refresh_token) rejects the mismatched cache!
+    std::filesystem::copy_file(tmpDir / "gdrive_folder_cache.json",
+                               tmpDir / ("gdrive_folder_cache_custom_" + hashA8 + ".json"),
+                               std::filesystem::copy_options::overwrite_existing, ec);
+    int listsBeforeTampered = srvCustomA.metrics.listCalls;
+    {
+        auto pCust2 = std::make_unique<GoogleDriveProvider>();
+        pCust2->SetOAuthClientForTesting(true, cidA, "GOCSPX-alpha");
+        pCust2->InitForTesting(std::make_unique<MockTransport>(&srvCustomA),
+                               std::make_unique<BoundMockTokenStore>("same_google_refresh_token", hashA),
+                               custTokPath);
+        pCust2->SetTimingForTesting(0, 0);
+        std::vector<uint8_t> out;
+        EXPECT_TRUE(pCust2->DownloadWithStatus("777/5000/state.cloudredirect", out) ==
+                        ICloudProvider::DownloadStatus::Ok,
+                    "custom OAuth A ignores folder cache signed by default OAuth even with same refresh token");
+        EXPECT_EQ(std::string(out.begin(), out.end()), "custom_a_save", "custom A still fetches its own save");
+        pCust2->Shutdown();
+    }
+    EXPECT_TRUE(srvCustomA.metrics.listCalls - listsBeforeTampered >= 3,
+                "mismatched OAuth client signature forces fresh folder resolution");
+
+    // 4. StatsStore legacy playtime migration markers are isolated per OAuth scope!
+    auto statsRoot = tmpDir / "stats_root";
+    std::filesystem::create_directories(statsRoot, ec);
+    std::atomic<int> defaultProbes{0}, customProbes{0};
+
+    auto runSeedForScope = [&](const std::string& scope, std::atomic<int>& counter) {
+        StatsStore::ResetForTesting();
+        StatsStore::Init(statsRoot.string(), "");
+        StatsStore::SetCloudScopeId(scope);
+        StatsStore::SetAccountIdProvider([]() -> uint32_t { return 99999; });
+        StatsStore::SetNamespacePredicate([](uint32_t) { return true; });
+        StatsStore::SetCloudProvider(
+            [](std::unordered_map<uint32_t, std::string>& out) -> bool { out.clear(); return true; },
+            [](const std::unordered_map<uint32_t, std::string>&) {},
+            nullptr, nullptr);
+        StatsStore::SetCloudLegacyPlaytimeCheckedPull(
+            [&](uint32_t, std::string&) -> StatsStore::LegacyPullStatus {
+                counter.fetch_add(1);
+                return StatsStore::LegacyPullStatus::Missing;
+            });
+        StatsStore::SeedApps({3001});
+    };
+
+    // Launch 1 on default scope -> probes once & writes legacy default marker path
+    runSeedForScope("gdrive:default", defaultProbes);
+    EXPECT_EQ(defaultProbes.load(), 1, "default scope probes legacy playtime once");
+    EXPECT_TRUE(std::filesystem::exists(statsRoot / "stats" / ".legacy_pt_cloud_v2" / "3001"),
+                "default scope keeps backward-compatible .legacy_pt_cloud_v2/<app> path");
+
+    // Launch 2 on custom scope A -> must NOT be blocked by default scope's marker!
+    runSeedForScope("gdrive:custom:" + hashA8, customProbes);
+    EXPECT_EQ(customProbes.load(), 1, "custom scope probes legacy playtime independently from default scope");
+    EXPECT_TRUE(std::filesystem::exists(statsRoot / "stats" / ".legacy_pt_cloud_v2" / ("gdrive_custom_" + hashA8) / "3001"),
+                "custom scope writes marker into isolated scope subdirectory");
+
+    // Launch 3 back on default scope (rollback) -> default marker still present -> 0 extra probes!
+    runSeedForScope("gdrive:default", defaultProbes);
+    EXPECT_EQ(defaultProbes.load(), 1, "rollback to default scope reuses preserved default marker (0 extra probes)");
+
+    // Launch 4 back on custom scope A -> custom marker still present -> 0 extra probes!
+    runSeedForScope("gdrive:custom:" + hashA8, customProbes);
+    EXPECT_EQ(customProbes.load(), 1, "custom scope reuses its own isolated marker (0 extra probes)");
+
+    StatsStore::ResetForTesting();
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
 } // namespace
 
 // Offline stubs so this test binary can never reach the real network or OS keyring.
@@ -1637,8 +2112,15 @@ std::unique_ptr<IHttpTransport> CreateHttpTransport(const char*) {
 std::unique_ptr<ITokenStore> CreateTokenStore() {
     class OverrideTokenStore : public ITokenStore {
     public:
-        std::string Read(const std::string&) override {
+        std::string Read(const std::string& path) override {
             if (!g_mockTokenJsonOverride.empty()) return g_mockTokenJsonOverride;
+            if (!path.empty()) {
+                std::ifstream f(path, std::ios::binary);
+                if (f.good()) {
+                    return std::string((std::istreambuf_iterator<char>(f)),
+                                       std::istreambuf_iterator<char>());
+                }
+            }
             return "{\"access_token\":\"test_access_tok\",\"refresh_token\":\"test_refresh_tok\",\"expires_at\":4102444800}";
         }
         bool Write(const std::string&, const std::string&) override { return true; }
@@ -1664,6 +2146,10 @@ int main() {
     TestStatsStoreSeedNonBlockingAndLegacyMarkers();
     TestPersistentFolderCacheSelfHealingAndAccountIsolation();
     TestLegacyPlaytimeCheckedMarkers();
+    TestCustomOAuthValidationAndJsonParsing();
+    TestCustomOAuthConfigResolutionAndFailClosed();
+    TestCustomOAuthTokenBindingAndRefresh();
+    TestCustomOAuthCacheAndMigrationScopeIsolation();
 
     if (g_failures == 0) {
         std::cout << "[PASS] All google_drive_sync_tests passed!\n";

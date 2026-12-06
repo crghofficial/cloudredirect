@@ -486,6 +486,59 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/pending_ops_journal_tests.cpp
     add_test(NAME pending_ops_journal_tests COMMAND pending_ops_journal_tests)
 endif()
 
+if(EXISTS ${CMAKE_SOURCE_DIR}/tests/google_drive_sync_tests.cpp
+   AND NOT TARGET google_drive_sync_tests)
+    add_executable(google_drive_sync_tests
+        tests/google_drive_sync_tests.cpp
+        src/common/cloud_work_queue.cpp
+        src/common/cloud_storage.cpp
+        src/common/local_storage.cpp
+        src/common/local_metadata_store.cpp
+        src/common/legacy_metadata_cleanup.cpp
+        src/common/manifest_store.cpp
+        src/common/app_state.cpp
+        src/common/coop_yield.cpp
+        src/common/token_store.cpp
+        src/common/cloud_staging.cpp
+        src/common/pending_ops_journal.cpp
+        src/common/json.cpp
+        src/common/cloud_provider_base.cpp
+        src/common/sigv4.cpp
+        src/common/sha256_hmac.cpp
+        src/common/autocloud_scan.cpp
+        src/common/vdf.cpp
+        src/common/metadata_sync.cpp
+        src/common/stats_store.cpp
+        src/providers/google_drive.cpp
+        src/providers/onedrive.cpp
+        src/providers/local_disk_provider.cpp
+        src/providers/s3_provider.cpp
+        src/providers/r2_provider.cpp
+    )
+    target_include_directories(google_drive_sync_tests PRIVATE src/common src/providers)
+    target_compile_definitions(google_drive_sync_tests PRIVATE
+        CR_RELEASE_VERSION="${CR_RELEASE_VERSION}")
+    if(WIN32)
+        target_include_directories(google_drive_sync_tests PRIVATE src/platform/win)
+        target_sources(google_drive_sync_tests PRIVATE
+            src/platform/win/log.cpp
+            src/platform/win/platform_win.cpp
+            src/platform/win/http_util.cpp
+        )
+        target_link_libraries(google_drive_sync_tests PRIVATE Shlwapi Advapi32 Crypt32 Shell32 Ole32)
+    else()
+        target_include_directories(google_drive_sync_tests PRIVATE src/platform/linux)
+        target_sources(google_drive_sync_tests PRIVATE
+            src/platform/linux/log.cpp
+            src/platform/linux/platform_linux.cpp
+            src/platform/linux/http_util.cpp
+            src/platform/linux/file_util.cpp
+        )
+        target_link_libraries(google_drive_sync_tests PRIVATE pthread dl)
+    endif()
+    add_test(NAME google_drive_sync_tests COMMAND google_drive_sync_tests)
+endif()
+
 # ── UI (Windows only) ───────────────────────────────────────────────────
 
 if(WIN32)

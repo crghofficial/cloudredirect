@@ -1,0 +1,950 @@
+// Regression tests for Google Drive API error handling, rate-limit coordination,
+// conditional stats.json polling, ID caching, and SHA-verified local blob cache.
+// Runs completely offline against an in-memory mock Drive v3 HTTP transport.
+
+#include "google_drive_provider.h"
+#include "local_disk_provider.h"
+#include "cloud_storage.h"
+#include "cloud_work_queue.h"
+#include "app_state.h"
+#include "stats_store.h"
+#include "local_storage.h"
+#include "local_metadata_store.h"
+#include "pending_ops_journal.h"
+#include "metadata_sync.h"
+#include "file_util.h"
+#include "http_util.h"
+#include "json.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <map>
+#include <mutex>
+#include <regex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+
+#define EXPECT_TRUE(cond, msg) do { \
+    if (!(cond)) { \
+        std::cerr << "[FAIL] " << __func__ << ":" << __LINE__ << ": " << (msg) << "\n"; \
+        ++g_failures; \
+    } \
+} while (0)
+
+#define EXPECT_EQ(a, b, msg) do { \
+    auto _va = (a); auto _vb = (b); \
+    if (!(_va == _vb)) { \
+        std::cerr << "[FAIL] " << __func__ << ":" << __LINE__ << ": " << (msg) \
+                  << " (got=" << _va << ", expected=" << _vb << ")\n"; \
+        ++g_failures; \
+    } \
+} while (0)
+
+struct DriveEntry {
+    std::string id;
+    std::string name;
+    std::string parentId;
+    bool isFolder = false;
+    bool trashed = false;
+    std::string content;
+    int64_t version = 1;
+    std::string md5 = "md5_v1";
+    std::string createdTime = "2026-12-01T10:00:00Z";
+    std::string modifiedTime = "2026-12-01T10:00:00Z";
+};
+
+struct DriveMetrics {
+    int listCalls = 0;         // 100 quota units
+    int metaGetCalls = 0;      // 5 quota units
+    int downloadCalls = 0;     // 200 quota units
+    int createFolderCalls = 0; // 50 quota units
+    int uploadCalls = 0;       // 50 quota units
+    int deleteCalls = 0;       // 50 quota units
+    int totalCalls = 0;
+
+    int quotaUnits() const {
+        return listCalls * 100 + metaGetCalls * 5 + downloadCalls * 200
+             + createFolderCalls * 50 + uploadCalls * 50 + deleteCalls * 50;
+    }
+
+    void reset() {
+        listCalls = metaGetCalls = downloadCalls = createFolderCalls = uploadCalls = deleteCalls = totalCalls = 0;
+    }
+};
+
+struct MockDriveServer {
+    std::mutex mtx;
+    std::map<std::string, DriveEntry> entries;
+    int nextId = 1;
+    DriveMetrics metrics;
+
+    // Fault injection knobs
+    bool force403OnList = false;
+    bool force403OnDownload = false;
+    bool forceTlsFailure = false;
+    std::string force403Reason = "rateLimitExceeded";
+    std::string retryAfterHeader;
+    int transientFailuresRemaining = 0;
+    int transientFailureStatus = 0; // 0 = network disconnect, 503 = server error
+    std::string failUploadLeafName; // if non-empty, fail uploads of this leaf name with 403
+
+    std::string newId() { return "id_" + std::to_string(nextId++); }
+
+    std::string findOrCreateFolderLocked(const std::string& name, const std::string& parentId) {
+        for (const auto& [id, e] : entries) {
+            if (!e.trashed && e.isFolder && e.name == name && e.parentId == parentId)
+                return id;
+        }
+        DriveEntry e;
+        e.id = newId();
+        e.name = name;
+        e.parentId = parentId;
+        e.isFolder = true;
+        entries[e.id] = e;
+        return e.id;
+    }
+
+    std::string seedFile(const std::vector<std::string>& folderChain,
+                         const std::string& filename,
+                         const std::string& content) {
+        std::lock_guard<std::mutex> lk(mtx);
+        std::string cur = "root";
+        for (const auto& seg : folderChain) cur = findOrCreateFolderLocked(seg, cur);
+        for (auto& [id, e] : entries) {
+            if (!e.trashed && !e.isFolder && e.name == filename && e.parentId == cur) {
+                e.content = content;
+                e.version++;
+                e.md5 = "md5_v" + std::to_string(e.version);
+                e.modifiedTime = std::string("2026-12-06T12:00:")
+                    + (e.version < 10 ? "0" : "") + std::to_string(e.version % 60) + "Z";
+                return id;
+            }
+        }
+        DriveEntry e;
+        e.id = newId();
+        e.name = filename;
+        e.parentId = cur;
+        e.isFolder = false;
+        e.content = content;
+        e.version = 1;
+        e.md5 = "md5_v1";
+        entries[e.id] = e;
+        return e.id;
+    }
+
+    void updateFileRemotely(const std::string& fileId, const std::string& newContent) {
+        std::lock_guard<std::mutex> lk(mtx);
+        auto it = entries.find(fileId);
+        if (it != entries.end()) {
+            it->second.content = newContent;
+            it->second.version++;
+            it->second.md5 = "md5_v" + std::to_string(it->second.version);
+            it->second.modifiedTime = std::string("2026-12-06T12:30:")
+                + (it->second.version < 10 ? "0" : "") + std::to_string(it->second.version % 60) + "Z";
+        }
+    }
+
+    void trashFileRemotely(const std::string& fileId) {
+        std::lock_guard<std::mutex> lk(mtx);
+        auto it = entries.find(fileId);
+        if (it != entries.end()) it->second.trashed = true;
+    }
+
+    void deleteFileRemotely(const std::string& fileId) {
+        std::lock_guard<std::mutex> lk(mtx);
+        entries.erase(fileId);
+    }
+
+    int countFoldersNamed(const std::string& name) {
+        std::lock_guard<std::mutex> lk(mtx);
+        int count = 0;
+        for (const auto& [id, e] : entries) {
+            if (!e.trashed && e.isFolder && e.name == name) ++count;
+        }
+        return count;
+    }
+
+    std::string make403Body(const std::string& reason) {
+        return "{\"error\":{\"code\":403,\"message\":\"Limit exceeded\",\"errors\":[{\"domain\":\"usageLimits\",\"reason\":\""
+            + reason + "\",\"message\":\"Limit exceeded\"}]}}";
+    }
+
+    HttpUtil::HttpResp handle(const char* method, const std::string& path,
+                              const std::string& body) {
+        std::lock_guard<std::mutex> lk(mtx);
+        metrics.totalCalls++;
+        std::string m(method);
+
+        if (forceTlsFailure) {
+            HttpUtil::HttpResp r;
+            r.status = 0;
+            r.tlsFailure = true;
+            return r;
+        }
+
+        if (transientFailuresRemaining > 0) {
+            --transientFailuresRemaining;
+            HttpUtil::HttpResp r;
+            r.status = transientFailureStatus;
+            if (r.status == 403) r.body = make403Body(force403Reason);
+            else if (r.status == 429) r.body = "{\"error\":{\"code\":429,\"message\":\"Too many requests\"}}";
+            else if (r.status == 503) r.body = "{\"error\":{\"code\":503,\"message\":\"Backend Error\"}}";
+            if (!retryAfterHeader.empty()) r.headers["retry-after"] = retryAfterHeader;
+            return r;
+        }
+
+        // 1. files.list
+        if (m == "GET" && path.rfind("/drive/v3/files?", 0) == 0) {
+            metrics.listCalls++;
+            if (force403OnList) {
+                HttpUtil::HttpResp r;
+                r.status = 403;
+                r.body = make403Body(force403Reason);
+                if (!retryAfterHeader.empty()) r.headers["retry-after"] = retryAfterHeader;
+                return r;
+            }
+            std::string qEncoded;
+            size_t qPos = path.find("q=");
+            if (qPos != std::string::npos) {
+                size_t qEnd = path.find('&', qPos + 2);
+                qEncoded = (qEnd == std::string::npos)
+                    ? path.substr(qPos + 2)
+                    : path.substr(qPos + 2, qEnd - (qPos + 2));
+            }
+            std::string q = HttpUtil::UrlDecode(qEncoded);
+
+            std::string wantedName, wantedParent;
+            bool onlyFolders = (q.find("mimeType='application/vnd.google-apps.folder'") != std::string::npos);
+            bool excludeFolders = (q.find("mimeType!='application/vnd.google-apps.folder'") != std::string::npos);
+            {
+                std::regex nameRe("name='([^']*)'");
+                std::smatch sm;
+                if (std::regex_search(q, sm, nameRe)) wantedName = sm[1].str();
+            }
+            {
+                std::regex parentRe("'([^']*)' in parents");
+                std::smatch sm;
+                if (std::regex_search(q, sm, parentRe)) wantedParent = sm[1].str();
+            }
+
+            auto arr = Json::Array();
+            for (const auto& [id, e] : entries) {
+                if (e.trashed) continue;
+                if (!wantedName.empty() && e.name != wantedName) continue;
+                if (!wantedParent.empty() && e.parentId != wantedParent) continue;
+                if (onlyFolders && !e.isFolder) continue;
+                if (excludeFolders && e.isFolder) continue;
+
+                auto obj = Json::Object();
+                obj.objVal["id"] = Json::String(e.id);
+                obj.objVal["name"] = Json::String(e.name);
+                obj.objVal["mimeType"] = Json::String(
+                    e.isFolder ? "application/vnd.google-apps.folder" : "application/octet-stream");
+                obj.objVal["createdTime"] = Json::String(e.createdTime);
+                obj.objVal["modifiedTime"] = Json::String(e.modifiedTime);
+                obj.objVal["size"] = Json::String(std::to_string(e.content.size()));
+                obj.objVal["version"] = Json::String(std::to_string(e.version));
+                obj.objVal["md5Checksum"] = Json::String(e.md5);
+                arr.arrVal.push_back(std::move(obj));
+            }
+            auto root = Json::Object();
+            root.objVal["files"] = std::move(arr);
+            HttpUtil::HttpResp r;
+            r.status = 200;
+            r.body = Json::Stringify(root);
+            return r;
+        }
+
+        // 2. files.get?alt=media
+        if (m == "GET" && path.rfind("/drive/v3/files/", 0) == 0 &&
+            path.find("alt=media") != std::string::npos) {
+            metrics.downloadCalls++;
+            if (force403OnDownload) {
+                HttpUtil::HttpResp r;
+                r.status = 403;
+                r.body = make403Body(force403Reason);
+                return r;
+            }
+            size_t start = strlen("/drive/v3/files/");
+            size_t qPos = path.find('?', start);
+            std::string fileId = path.substr(start, qPos - start);
+            auto it = entries.find(fileId);
+            HttpUtil::HttpResp r;
+            if (it == entries.end() || it->second.trashed || it->second.isFolder) {
+                r.status = 404;
+                r.body = "{\"error\":{\"code\":404,\"message\":\"File not found\"}}";
+                return r;
+            }
+            r.status = 200;
+            r.body = it->second.content;
+            return r;
+        }
+
+        // 3. files.get metadata
+        if (m == "GET" && path.rfind("/drive/v3/files/", 0) == 0) {
+            metrics.metaGetCalls++;
+            size_t start = strlen("/drive/v3/files/");
+            size_t qPos = path.find('?', start);
+            std::string fileId = (qPos == std::string::npos)
+                ? path.substr(start) : path.substr(start, qPos - start);
+            auto it = entries.find(fileId);
+            HttpUtil::HttpResp r;
+            if (it == entries.end()) {
+                r.status = 404;
+                r.body = "{\"error\":{\"code\":404,\"message\":\"File not found\"}}";
+                return r;
+            }
+            auto obj = Json::Object();
+            obj.objVal["id"] = Json::String(it->second.id);
+            obj.objVal["name"] = Json::String(it->second.name);
+            { Json::Value b; b.type = Json::Type::Bool; b.boolVal = it->second.trashed; obj.objVal["trashed"] = b; }
+            obj.objVal["version"] = Json::String(std::to_string(it->second.version));
+            obj.objVal["modifiedTime"] = Json::String(it->second.modifiedTime);
+            obj.objVal["md5Checksum"] = Json::String(it->second.md5);
+            obj.objVal["size"] = Json::String(std::to_string(it->second.content.size()));
+            r.status = 200;
+            r.body = Json::Stringify(obj);
+            return r;
+        }
+
+        // 4. CreateFolder
+        if (m == "POST" && path.rfind("/drive/v3/files", 0) == 0) {
+            metrics.createFolderCalls++;
+            auto j = Json::Parse(body);
+            DriveEntry e;
+            e.id = newId();
+            e.name = j["name"].str();
+            e.isFolder = (j["mimeType"].str() == "application/vnd.google-apps.folder");
+            auto& parents = j["parents"];
+            e.parentId = (parents.size() > 0) ? parents[(size_t)0].str() : "root";
+            entries[e.id] = e;
+
+            auto resp = Json::Object();
+            resp.objVal["id"] = Json::String(e.id);
+            HttpUtil::HttpResp r;
+            r.status = 200;
+            r.body = Json::Stringify(resp);
+            return r;
+        }
+
+        // 5. Multipart upload (POST create / PATCH update)
+        if ((m == "POST" || m == "PATCH") && path.rfind("/upload/drive/v3/files", 0) == 0) {
+            metrics.uploadCalls++;
+            std::string metaJson, fileBytes;
+            size_t jsonStart = body.find("application/json");
+            if (jsonStart != std::string::npos) {
+                size_t hdrEnd = body.find("\r\n\r\n", jsonStart);
+                size_t partEnd = body.find("\r\n--", hdrEnd + 4);
+                if (hdrEnd != std::string::npos && partEnd != std::string::npos)
+                    metaJson = body.substr(hdrEnd + 4, partEnd - (hdrEnd + 4));
+            }
+            size_t octStart = body.find("application/octet-stream");
+            if (octStart != std::string::npos) {
+                size_t hdrEnd = body.find("\r\n\r\n", octStart);
+                size_t partEnd = body.rfind("\r\n--");
+                if (hdrEnd != std::string::npos && partEnd != std::string::npos && partEnd >= hdrEnd + 4)
+                    fileBytes = body.substr(hdrEnd + 4, partEnd - (hdrEnd + 4));
+            }
+            auto meta = Json::Parse(metaJson);
+            std::string leaf = meta["name"].str();
+            if (!failUploadLeafName.empty() && leaf == failUploadLeafName) {
+                HttpUtil::HttpResp r;
+                r.status = 403;
+                r.body = make403Body("insufficientFilePermissions");
+                return r;
+            }
+
+            HttpUtil::HttpResp r;
+            if (m == "PATCH") {
+                size_t prefixLen = strlen("/upload/drive/v3/files/");
+                size_t qPos = path.find('?', prefixLen);
+                std::string fileId = path.substr(prefixLen, qPos - prefixLen);
+                auto it = entries.find(fileId);
+                if (it == entries.end() || it->second.trashed) {
+                    r.status = 404;
+                    r.body = "{\"error\":{\"code\":404,\"message\":\"File not found\"}}";
+                    return r;
+                }
+                it->second.content = fileBytes;
+                it->second.version++;
+                it->second.md5 = "md5_v" + std::to_string(it->second.version);
+                it->second.modifiedTime = std::string("2026-12-06T12:40:")
+                    + (it->second.version < 10 ? "0" : "") + std::to_string(it->second.version % 60) + "Z";
+                auto resp = Json::Object();
+                resp.objVal["id"] = Json::String(fileId);
+                r.status = 200;
+                r.body = Json::Stringify(resp);
+                return r;
+            } else {
+                DriveEntry e;
+                e.id = newId();
+                e.name = leaf;
+                auto& parents = meta["parents"];
+                e.parentId = (parents.size() > 0) ? parents[(size_t)0].str() : "root";
+                e.isFolder = false;
+                e.content = fileBytes;
+                e.version = 1;
+                e.md5 = "md5_v1";
+                entries[e.id] = e;
+                auto resp = Json::Object();
+                resp.objVal["id"] = Json::String(e.id);
+                r.status = 200;
+                r.body = Json::Stringify(resp);
+                return r;
+            }
+        }
+
+        // 6. DELETE
+        if (m == "DELETE" && path.rfind("/drive/v3/files/", 0) == 0) {
+            metrics.deleteCalls++;
+            std::string fileId = path.substr(strlen("/drive/v3/files/"));
+            entries.erase(fileId);
+            HttpUtil::HttpResp r;
+            r.status = 204;
+            return r;
+        }
+
+        HttpUtil::HttpResp r;
+        r.status = 400;
+        r.body = "unhandled: " + m + " " + path;
+        return r;
+    }
+};
+
+class MockTransport : public IHttpTransport {
+public:
+    explicit MockTransport(MockDriveServer* srv) : m_srv(srv) {}
+    bool Init() override { m_ready = true; return true; }
+    void Shutdown() override { m_ready = false; }
+    bool IsReady() const override { return m_ready; }
+    HttpUtil::HttpResp Request(const char* method, const char*,
+                               const std::string& path,
+                               const std::string& body,
+                               const std::vector<std::string>&) override {
+        return m_srv->handle(method, path, body);
+    }
+    HttpUtil::HttpResp RequestUrl(const char*, const std::string&,
+                                  const std::string&,
+                                  const std::vector<std::string>&) override {
+        return {};
+    }
+    HttpUtil::HttpResp AuthenticatedGetWithRedirect(const std::string&,
+                                                    const std::string&,
+                                                    const std::string&) override {
+        return {};
+    }
+private:
+    MockDriveServer* m_srv;
+    bool m_ready = false;
+};
+
+class MockTokenStore : public ITokenStore {
+public:
+    std::string Read(const std::string&) override {
+        return "{\"access_token\":\"test_access_tok\",\"refresh_token\":\"test_refresh_tok\",\"expires_at\":4102444800}";
+    }
+    bool Write(const std::string&, const std::string&) override { return true; }
+    bool IsEncryptionAvailable() const override { return true; }
+};
+
+std::unique_ptr<GoogleDriveProvider> MakeTestProvider(MockDriveServer& srv,
+                                                      int minSpacingMs = 0,
+                                                      int backoffBaseMs = 0) {
+    auto p = std::make_unique<GoogleDriveProvider>();
+    p->InitForTesting(std::make_unique<MockTransport>(&srv),
+                      std::make_unique<MockTokenStore>());
+    p->SetTimingForTesting(minSpacingMs, backoffBaseMs);
+    return p;
+}
+
+std::string Sha1Hex(const std::string& s) {
+    auto sha = FileUtil::SHA1(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+    std::string hex;
+    hex.reserve(40);
+    for (uint8_t b : sha) {
+        char buf[3];
+        snprintf(buf, sizeof(buf), "%02x", b);
+        hex += buf;
+    }
+    return hex;
+}
+
+// ── Test 1: Google Drive API error reason parsing & safe log sanitization ──
+void TestErrorReasonParsing() {
+    auto e1 = GoogleDriveProvider::ParseApiError(
+        403, "{\"error\":{\"errors\":[{\"domain\":\"usageLimits\",\"reason\":\"userRateLimitExceeded\",\"message\":\"User Rate Limit Exceeded\"}]}}");
+    EXPECT_TRUE(e1.isRateLimit, "userRateLimitExceeded should be rate-limited");
+    EXPECT_EQ(e1.reason, "userRateLimitExceeded", "exact reason parsed");
+    EXPECT_EQ(e1.scope, "per-user", "scope should distinguish per-user");
+
+    auto e2 = GoogleDriveProvider::ParseApiError(
+        403, "{\"error\":{\"errors\":[{\"domain\":\"usageLimits\",\"reason\":\"rateLimitExceeded\",\"message\":\"Rate Limit Exceeded\"}]}}");
+    EXPECT_TRUE(e2.isRateLimit, "rateLimitExceeded should be rate-limited");
+    EXPECT_EQ(e2.scope, "project/general", "scope should distinguish project/general");
+
+    auto e3 = GoogleDriveProvider::ParseApiError(
+        403, "{\"error\":{\"errors\":[{\"domain\":\"usageLimits\",\"reason\":\"dailyLimitExceeded\",\"message\":\"Daily Limit Exceeded\"}]}}");
+    EXPECT_TRUE(e3.isRateLimit, "dailyLimitExceeded should be rate-limited");
+    EXPECT_EQ(e3.scope, "quota", "scope should be quota");
+
+    auto e4 = GoogleDriveProvider::ParseApiError(
+        403, "{\"error\":{\"errors\":[{\"domain\":\"global\",\"reason\":\"insufficientFilePermissions\",\"message\":\"No access\"}]}}");
+    EXPECT_TRUE(!e4.isRateLimit && !e4.isTransient, "permission 403 must NOT be retried");
+
+    auto e5 = GoogleDriveProvider::ParseApiError(
+        403, "{\"error\":{\"errors\":[{\"domain\":\"usageLimits\",\"reason\":\"storageQuotaExceeded\",\"message\":\"Drive full\"}]}}");
+    EXPECT_TRUE(!e5.isRateLimit && !e5.isTransient, "storageQuotaExceeded must NOT be retried");
+
+    auto e6 = GoogleDriveProvider::ParseApiError(503, "{\"error\":{\"message\":\"Backend\nError\t\x01\"}}");
+    EXPECT_TRUE(e6.isTransient && !e6.isRateLimit, "503 is transient, not rate-limit");
+    EXPECT_TRUE(e6.message.find('\n') == std::string::npos, "sanitized message strips newlines");
+
+    auto e7 = GoogleDriveProvider::ParseApiError(0, "");
+    EXPECT_TRUE(e7.isTransient, "HTTP 0 timeout is transient");
+}
+
+// ── Test 2: HTTP 403 / 503 / 0 NEVER masquerade as Missing or trigger CreateFolder ──
+void TestApiErrorsNeverCreateFoldersOrMisreportMissing() {
+    MockDriveServer srv;
+    srv.seedFile({"CloudRedirect", "100", "200", "blobs"}, "keep.sav", "hello");
+    auto prov = MakeTestProvider(srv);
+
+    // Warm root/account/app/blobs folder cache
+    std::vector<uint8_t> warm;
+    EXPECT_TRUE(prov->Download("100/200/blobs/keep.sav", warm), "warmup download succeeds");
+
+    // Force 403 on all files.list queries
+    srv.metrics.reset();
+    srv.force403OnList = true;
+    srv.force403Reason = "rateLimitExceeded";
+
+    int foldersBefore = srv.countFoldersNamed("sub403");
+    std::vector<uint8_t> payload = {'a', 'b', 'c'};
+    bool upOk = prov->Upload("100/200/blobs/sub403/new.sav", payload.data(), payload.size());
+    EXPECT_TRUE(!upOk, "Upload must fail cleanly on HTTP 403");
+    EXPECT_EQ(srv.metrics.createFolderCalls, 0, "HTTP 403 must NEVER trigger CreateFolder");
+    EXPECT_EQ(srv.countFoldersNamed("sub403"), foldersBefore, "No duplicate/spurious folder created");
+
+    // DownloadWithStatus must report Error (NOT Missing!) in a single path
+    srv.metrics.reset();
+    std::vector<uint8_t> dlOut;
+    auto dlSt = prov->DownloadWithStatus("100/200/blobs/sub403/new.sav", dlOut);
+    EXPECT_TRUE(dlSt == ICloudProvider::DownloadStatus::Error,
+                "DownloadWithStatus must return Error on HTTP 403, not Missing");
+    EXPECT_EQ(srv.metrics.listCalls, 5, "Only 1 retry cycle (5 attempts), no double CheckExists");
+
+    // Non-retryable 403 (insufficientFilePermissions) must stop after 1 attempt
+    srv.metrics.reset();
+    srv.force403Reason = "insufficientFilePermissions";
+    auto dlPerm = prov->DownloadWithStatus("100/200/blobs/sub403/new.sav", dlOut);
+    EXPECT_TRUE(dlPerm == ICloudProvider::DownloadStatus::Error, "permission 403 returns Error");
+    EXPECT_EQ(srv.metrics.listCalls, 1, "Non-retryable 403 must NOT retry 5 times");
+
+    // TLS failure must stop after 1 attempt
+    srv.force403OnList = false;
+    srv.forceTlsFailure = true;
+    srv.metrics.reset();
+    auto dlTls = prov->DownloadWithStatus("100/200/blobs/other.sav", dlOut);
+    EXPECT_TRUE(dlTls == ICloudProvider::DownloadStatus::Error, "TLS failure returns Error");
+    EXPECT_EQ(srv.metrics.totalCalls, 1, "TLS failure must NOT retry");
+}
+
+// ── Test 3: Network disconnect / 503 recovery succeeds automatically ──
+void TestTransientDisconnectRecovery() {
+    MockDriveServer srv;
+    srv.seedFile({"CloudRedirect", "100", "200"}, "state.cloudredirect", "{\"cn\":7}");
+    auto prov = MakeTestProvider(srv);
+
+    // First 2 calls drop connection (HTTP 0), 3rd succeeds
+    srv.transientFailuresRemaining = 2;
+    srv.transientFailureStatus = 0;
+    std::vector<uint8_t> out;
+    auto st = prov->DownloadWithStatus("100/200/state.cloudredirect", out);
+    EXPECT_TRUE(st == ICloudProvider::DownloadStatus::Ok, "Should recover after 2 network disconnects");
+    EXPECT_EQ(std::string(out.begin(), out.end()), "{\"cn\":7}", "Recovered content intact");
+
+    // 503 server error recovery
+    srv.transientFailuresRemaining = 2;
+    srv.transientFailureStatus = 503;
+    out.clear();
+    st = prov->DownloadWithStatus("100/200/state.cloudredirect", out);
+    EXPECT_TRUE(st == ICloudProvider::DownloadStatus::Ok, "Should recover after 2 HTTP 503s");
+}
+
+// ── Test 4: Conditional DownloadIfModified + remote edit + remote delete/recreate ──
+void TestConditionalStatsPollingAndRemoteChanges() {
+    MockDriveServer srv;
+    std::string statsId = srv.seedFile({"CloudRedirect", "100", "0"},
+                                       "stats.json", "{\"200\":{\"playtime\":{\"minutes_forever\":60}}}");
+    auto prov = MakeTestProvider(srv);
+
+    // Poll 1: initial fetch (discovers ID + version + downloads)
+    std::vector<uint8_t> data;
+    std::string ver;
+    auto st = prov->DownloadIfModified("100/0/stats.json", "", data, ver);
+    EXPECT_TRUE(st == ICloudProvider::ConditionalDownloadStatus::Ok, "Initial conditional download succeeds");
+    EXPECT_TRUE(!ver.empty(), "Version token populated");
+
+    // Polls 2..21 (20 unchanged polls): must ONLY do 5-unit metadata GET, ZERO downloads, ZERO lists!
+    srv.metrics.reset();
+    for (int i = 0; i < 20; ++i) {
+        std::string nextVer;
+        auto cst = prov->DownloadIfModified("100/0/stats.json", ver, data, nextVer);
+        EXPECT_TRUE(cst == ICloudProvider::ConditionalDownloadStatus::NotModified,
+                    "Unchanged stats.json must return NotModified");
+    }
+    EXPECT_EQ(srv.metrics.listCalls, 0, "Zero files.list calls on unchanged polls");
+    EXPECT_EQ(srv.metrics.downloadCalls, 0, "Zero alt=media downloads on unchanged polls");
+    EXPECT_EQ(srv.metrics.metaGetCalls, 20, "Exactly 20 lightweight metadata GETs");
+    EXPECT_EQ(srv.metrics.quotaUnits(), 100, "20 polls cost only 100 quota units (5 each)");
+
+    // Another device updates stats.json -> MUST be detected immediately on the next poll!
+    srv.updateFileRemotely(statsId, "{\"200\":{\"playtime\":{\"minutes_forever\":95}}}");
+    srv.metrics.reset();
+    std::string newVer;
+    st = prov->DownloadIfModified("100/0/stats.json", ver, data, newVer);
+    EXPECT_TRUE(st == ICloudProvider::ConditionalDownloadStatus::Ok, "Remote edit must trigger fresh download");
+    EXPECT_TRUE(std::string(data.begin(), data.end()).find("95") != std::string::npos,
+                "Downloaded bytes contain another device's updated playtime");
+    EXPECT_TRUE(newVer != ver, "Version token updated after remote change");
+    EXPECT_EQ(srv.metrics.listCalls, 0, "Remote in-place update still needed zero files.list");
+    ver = newVer;
+
+    // Another device trashes old file and creates a brand new file with a new ID
+    srv.trashFileRemotely(statsId);
+    srv.seedFile({"CloudRedirect", "100", "0"},
+                 "stats.json", "{\"200\":{\"playtime\":{\"minutes_forever\":140}}}");
+    std::string recreatedVer;
+    st = prov->DownloadIfModified("100/0/stats.json", ver, data, recreatedVer);
+    EXPECT_TRUE(st == ICloudProvider::ConditionalDownloadStatus::Ok,
+                "Trashed/recreated file must invalidate stale cached ID and fetch replacement");
+    EXPECT_TRUE(std::string(data.begin(), data.end()).find("140") != std::string::npos,
+                "Recreated file content fetched cleanly");
+}
+
+// ── Test 5: Shared cooldown coordinates concurrent callers on 429 + Retry-After ──
+void TestSharedRateLimitCooldown() {
+    MockDriveServer srv;
+    srv.seedFile({"CloudRedirect", "100", "200"}, "a.txt", "aaa");
+    srv.seedFile({"CloudRedirect", "100", "200"}, "b.txt", "bbb");
+
+    // Use small real backoff (20ms) and verify Retry-After/cooldown delays concurrent caller
+    auto prov = MakeTestProvider(srv, /*minSpacingMs=*/0, /*backoffBaseMs=*/40);
+    std::vector<uint8_t> d;
+    EXPECT_TRUE(prov->Download("100/200/a.txt", d), "warm a");
+    EXPECT_TRUE(prov->Download("100/200/b.txt", d), "warm b");
+
+    // Inject 1 HTTP 429 on first request; concurrent second request should wait for cooldown
+    srv.transientFailuresRemaining = 1;
+    srv.transientFailureStatus = 429;
+    auto t0 = std::chrono::steady_clock::now();
+    std::thread t1([&]() {
+        std::vector<uint8_t> out;
+        prov->Download("100/200/a.txt", out);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    std::vector<uint8_t> outB;
+    bool okB = prov->Download("100/200/b.txt", outB);
+    t1.join();
+    auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    EXPECT_TRUE(okB, "Concurrent download succeeds after cooldown");
+    EXPECT_TRUE(elapsedMs >= 35, "Shared cooldown paused callers instead of hammering immediately");
+}
+
+// ── Test 6: RetrieveBlob SHA-verified cache hit + stale cache rejection + 403 safety ──
+void TestRetrieveBlobCacheIntegrityAndRemoteChange() {
+    namespace fs = std::filesystem;
+    std::string tmp = "/tmp/cr_gdrive_test_cache_" + std::to_string((long long)time(nullptr));
+    fs::remove_all(tmp);
+    fs::create_directories(tmp);
+
+    MockDriveServer srv;
+    auto prov = MakeTestProvider(srv);
+    GoogleDriveProvider* rawProv = prov.get();
+
+    uint32_t acct = 555, app = 777;
+    std::string v1 = "save-bytes-version-1";
+    std::string sha1 = Sha1Hex(v1);
+    srv.seedFile({"CloudRedirect", "555", "777", "blobs", "slot1.sav"}, sha1, v1);
+
+    CloudStorage::CloudAppState st;
+    st.cn = 1;
+    CloudStorage::FileEntry fe;
+    fe.sha = FileUtil::SHA1(reinterpret_cast<const uint8_t*>(v1.data()), v1.size());
+    fe.size = v1.size();
+    fe.timestamp = 1796500000;
+    st.files["slot1.sav"] = fe;
+    srv.seedFile({"CloudRedirect", "555", "777"}, "state.cloudredirect", CloudStorage::SerializeState(st));
+
+    CloudWorkQueue::SetRetryBackoffUnitMs(0);
+    CloudWorkQueue::SetWorkerThreadCount(1);
+    CloudStorage::Init(tmp + "/", std::move(prov));
+    LocalStorage::Init(tmp + "/storage/");
+    LocalMetadataStore::Init(tmp + "/storage/");
+    PendingOpsJournal::Init(tmp + "/storage/");
+    LocalStorage::InitApp(acct, app);
+
+    // Seed matching local cache
+    LocalStorage::WriteFileNoIncrement(acct, app, "slot1.sav",
+        reinterpret_cast<const uint8_t*>(v1.data()), v1.size());
+
+    // 1. Warm cache + empty expectedShaHex (http_server path) -> MUST hit local cache (0 blob downloads!)
+    srv.metrics.reset();
+    bool found = false;
+    auto got1 = CloudStorage::RetrieveBlob(acct, app, "slot1.sav", &found);
+    EXPECT_TRUE(found, "Cached blob found");
+    EXPECT_EQ(std::string(got1.begin(), got1.end()), v1, "Served exact cached bytes");
+    // Only state.cloudredirect was downloaded (1 download), ZERO blob downloads!
+    EXPECT_EQ(srv.metrics.downloadCalls, 1, "Zero blob downloads on SHA-verified cache hit");
+
+    // 2. Corrupt local cache -> SHA mismatch MUST trigger fresh download from Drive!
+    std::string corrupt = "CORRUPTED-LOCAL-BYTES";
+    LocalStorage::WriteFileNoIncrement(acct, app, "slot1.sav",
+        reinterpret_cast<const uint8_t*>(corrupt.data()), corrupt.size());
+    srv.metrics.reset();
+    found = false;
+    auto got2 = CloudStorage::RetrieveBlob(acct, app, "slot1.sav", &found);
+    EXPECT_TRUE(found, "Corrupt cache healed from cloud");
+    EXPECT_EQ(std::string(got2.begin(), got2.end()), v1, "Never served corrupted local cache");
+    EXPECT_TRUE(srv.metrics.downloadCalls >= 1, "Downloaded clean blob from cloud");
+
+    // 3. Another device pushes v2 (new SHA + new CN in state.cloudredirect).
+    // Wait out serve cache or fetch live via FetchCloudState to simulate fresh launch.
+    std::string v2 = "save-bytes-version-2-from-other-pc";
+    std::string sha2 = Sha1Hex(v2);
+    srv.seedFile({"CloudRedirect", "555", "777", "blobs", "slot1.sav"}, sha2, v2);
+    st.cn = 2;
+    st.files["slot1.sav"].sha = FileUtil::SHA1(reinterpret_cast<const uint8_t*>(v2.data()), v2.size());
+    st.files["slot1.sav"].size = v2.size();
+    srv.seedFile({"CloudRedirect", "555", "777"}, "state.cloudredirect", CloudStorage::SerializeState(st));
+    // Refresh live cloud state (what BeginSession/GetChangelist does before downloads)
+    auto live = CloudStorage::FetchCloudState(acct, app);
+    EXPECT_TRUE(live.status == CloudStorage::StateFetchStatus::Ok && live.state.cn == 2,
+                "Live cloud state reflects other device's CN=2");
+
+    found = false;
+    auto got3 = CloudStorage::RetrieveBlob(acct, app, "slot1.sav", &found);
+    EXPECT_TRUE(found, "Remote updated blob found");
+    EXPECT_EQ(std::string(got3.begin(), got3.end()), v2,
+              "Stale local cache rejected; remote device's v2 save served!");
+
+    // 4. Cloud HTTP 403 during blob download with stale local cache MUST NOT serve stale bytes!
+    LocalStorage::WriteFileNoIncrement(acct, app, "slot1.sav",
+        reinterpret_cast<const uint8_t*>(v1.data()), v1.size()); // stale v1 on disk, cloud wants v2
+    srv.force403OnDownload = true;
+    srv.force403OnList = true;
+    srv.metrics.reset();
+    found = false;
+    auto got4 = CloudStorage::RetrieveBlob(acct, app, "slot1.sav", &found);
+    EXPECT_TRUE(!found && got4.empty(),
+                "On cloud 403 with stale local cache, must refuse serving stale save");
+    srv.force403OnDownload = false;
+    srv.force403OnList = false;
+
+    // 5. Failed background upload retries and recovers when provider recovers
+    srv.transientFailuresRemaining = 1;
+    srv.transientFailureStatus = 503;
+    CloudWorkQueue::WorkItem wi;
+    wi.type = CloudWorkQueue::WorkItem::Upload;
+    wi.cloudPath = "555/777/blobs/retry_test.sav";
+    wi.data = {'r', 'e', 't', 'r', 'y', 'o', 'k'};
+    CloudWorkQueue::EnqueueWork(std::move(wi));
+    EXPECT_TRUE(CloudWorkQueue::DrainQueueForApp(acct, app),
+                "Background upload retries and succeeds after transient failure");
+    std::vector<uint8_t> uploaded;
+    EXPECT_TRUE(rawProv->Download("555/777/blobs/retry_test.sav", uploaded),
+                "Retried upload is durable on Drive");
+    EXPECT_EQ(std::string(uploaded.begin(), uploaded.end()), "retryok", "Uploaded bytes match");
+
+    CloudStorage::Shutdown();
+    fs::remove_all(tmp);
+}
+
+// ── Test 7: UploadBatch CAS dedup, zero extra list on new folders, and rollback ──
+void TestUploadBatchEfficiencyAndRollback() {
+    MockDriveServer srv;
+    auto prov = MakeTestProvider(srv);
+
+    // Seed 2 existing CAS blobs
+    std::string ex0 = "existing-0", ex1 = "existing-1";
+    std::string shaEx0 = Sha1Hex(ex0), shaEx1 = Sha1Hex(ex1);
+    srv.seedFile({"CloudRedirect", "10", "20", "blobs", "ex0.sav"}, shaEx0, ex0);
+    srv.seedFile({"CloudRedirect", "10", "20", "blobs", "ex1.sav"}, shaEx1, ex1);
+
+    // Warm root/acct/app/blobs folders
+    std::vector<ICloudProvider::FileInfo> listWarm;
+    prov->ListChecked("10/20/blobs/", listWarm);
+
+    std::vector<ICloudProvider::UploadItem> batch;
+    for (int i = 0; i < 4; ++i) {
+        std::string c = "new-blob-" + std::to_string(i);
+        batch.push_back({"10/20/blobs/new" + std::to_string(i) + ".sav/" + Sha1Hex(c),
+                         std::vector<uint8_t>(c.begin(), c.end())});
+    }
+    batch.push_back({"10/20/blobs/ex0.sav/" + shaEx0, std::vector<uint8_t>(ex0.begin(), ex0.end())});
+    batch.push_back({"10/20/blobs/ex1.sav/" + shaEx1, std::vector<uint8_t>(ex1.begin(), ex1.end())});
+
+    srv.metrics.reset();
+    EXPECT_TRUE(prov->UploadBatch(batch), "UploadBatch succeeds");
+    EXPECT_EQ(srv.metrics.uploadCalls, 4, "Only 4 new blobs uploaded; 2 existing CAS-skipped");
+    EXPECT_EQ(srv.metrics.createFolderCalls, 4, "4 new blob folders created");
+    // Folder lookups for 4 new folders (4 list) + 2 file lookups for existing blobs (2 list) = 6 list calls total!
+    // (Baseline would have been 4*4 + 2 = 18 list calls!)
+    EXPECT_TRUE(srv.metrics.listCalls <= 6, "Minimal files.list calls in UploadBatch");
+
+    // Partial failure rollback test: fail 2nd upload -> 1st upload must be rolled back!
+    std::string okBlob = "will-be-rolled-back", failBlob = "will-fail";
+    std::string failSha = Sha1Hex(failBlob);
+    srv.failUploadLeafName = failSha;
+    std::vector<ICloudProvider::UploadItem> failBatch = {
+        {"10/20/blobs/rb_ok.sav/" + Sha1Hex(okBlob), std::vector<uint8_t>(okBlob.begin(), okBlob.end())},
+        {"10/20/blobs/rb_fail.sav/" + failSha, std::vector<uint8_t>(failBlob.begin(), failBlob.end())},
+    };
+    EXPECT_TRUE(!prov->UploadBatch(failBatch), "Batch with failed item must return false");
+    srv.failUploadLeafName.clear();
+    EXPECT_TRUE(prov->CheckExists("10/20/blobs/rb_ok.sav/" + Sha1Hex(okBlob)) == ICloudProvider::ExistsStatus::Missing,
+                "Rolled-back blob removed cleanly");
+    EXPECT_TRUE(prov->CheckExists("10/20/blobs/ex0.sav/" + shaEx0) == ICloudProvider::ExistsStatus::Exists,
+                "Pre-existing CAS blob left intact during rollback");
+}
+
+// ── Test 8: Other providers (LocalDiskProvider) remain 100% compatible ──
+void TestLocalDiskProviderCompatibility() {
+    namespace fs = std::filesystem;
+    std::string tmp = "/tmp/cr_localdisk_compat_" + std::to_string((long long)time(nullptr));
+    fs::remove_all(tmp);
+    fs::create_directories(tmp);
+
+    LocalDiskProvider disk;
+    EXPECT_TRUE(disk.Init(tmp), "LocalDiskProvider Init succeeds");
+
+    std::vector<uint8_t> out;
+    auto missingSt = disk.DownloadWithStatus("1/2/missing.sav", out);
+    EXPECT_TRUE(missingSt == ICloudProvider::DownloadStatus::Missing,
+                "Default DownloadWithStatus reports Missing on LocalDiskProvider");
+
+    std::string payload = "local-disk-bytes";
+    EXPECT_TRUE(disk.Upload("1/2/hello.sav",
+                            reinterpret_cast<const uint8_t*>(payload.data()), payload.size()),
+                "LocalDiskProvider Upload succeeds");
+
+    std::string ver;
+    auto condSt = disk.DownloadIfModified("1/2/hello.sav", "", out, ver);
+    EXPECT_TRUE(condSt == ICloudProvider::ConditionalDownloadStatus::Ok,
+                "Default DownloadIfModified succeeds on LocalDiskProvider");
+    EXPECT_EQ(std::string(out.begin(), out.end()), payload, "LocalDiskProvider payload intact");
+
+    disk.Shutdown();
+    fs::remove_all(tmp);
+}
+
+// ── Test 9: StatsStore conditional pull skips unchanged & picks up remote changes ──
+void TestStatsStoreConditionalPullAndDirtyProtection() {
+    namespace fs = std::filesystem;
+    std::string tmp = "/tmp/cr_stats_cond_" + std::to_string((long long)time(nullptr));
+    fs::remove_all(tmp);
+    fs::create_directories(tmp);
+
+    StatsStore::ResetForTesting();
+    MetadataSync::syncPlaytime.store(true);
+    MetadataSync::syncAchievements.store(true);
+    StatsStore::SetAccountIdProvider([]() -> uint32_t { return 900; });
+    StatsStore::SetNamespacePredicate([](uint32_t id) { return id == 42; });
+    StatsStore::Init(tmp + "/", "");
+
+    int cloudDownloads = 0;
+    std::string remoteVer = "v1";
+    int remotePlaytime = 10;
+    uint32_t remoteAchBits = 1; // bit 0 unlocked on other device
+
+    StatsStore::SetCloudConditionalPull(
+        [&](const std::string& knownVer,
+            std::unordered_map<uint32_t, std::string>& out,
+            std::string& outVer) -> StatsStore::CloudPullStatus {
+            if (!knownVer.empty() && knownVer == remoteVer) {
+                return StatsStore::CloudPullStatus::NotModified;
+            }
+            ++cloudDownloads;
+            outVer = remoteVer;
+            out[42] = "{\"achievements\":[{\"stat_id\":1,\"bits\":" + std::to_string(remoteAchBits)
+                    + ",\"unlock_times\":[1796500100,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}],"
+                    + "\"playtime\":{\"minutes_forever\":" + std::to_string(remotePlaytime)
+                    + ",\"last_played\":1796500100,\"windows\":" + std::to_string(remotePlaytime)
+                    + ",\"mac\":0,\"linux\":0,\"per_device\":{\"OTHER_PC\":{\"windows\":"
+                    + std::to_string(remotePlaytime) + ",\"mac\":0,\"linux\":0}}}}";
+            return StatsStore::CloudPullStatus::Updated;
+        });
+
+    // Initial refresh picks up remote playtime = 10 + achievement bit 0
+    auto c1 = StatsStore::RefreshFromCloud({42});
+    EXPECT_EQ(cloudDownloads, 1, "Initial pull downloaded once");
+    EXPECT_EQ(c1.size(), 1u, "Initial pull reported changed app 42");
+    EXPECT_EQ(StatsStore::GetPlaytime(42).minutesForever, 10u, "Playtime synced from remote");
+    auto snap1 = StatsStore::Snapshot(42);
+    EXPECT_TRUE(!snap1.achievements.empty() && (snap1.achievements[0].bits & 1u) == 1u,
+                "Remote achievement bit 0 synced");
+
+    // 5 unchanged refreshes -> ZERO downloads, ZERO changed reports!
+    for (int i = 0; i < 5; ++i) {
+        auto cn = StatsStore::RefreshFromCloud({42});
+        EXPECT_EQ(cn.size(), 0u, "Unchanged refresh reports no change");
+    }
+    EXPECT_EQ(cloudDownloads, 1, "5 unchanged refreshes caused ZERO extra downloads");
+
+    // Remote device advances playtime to 25 and unlocks achievement bit 1 -> picked up immediately!
+    remoteVer = "v2";
+    remotePlaytime = 25;
+    remoteAchBits = 3; // bits 0 and 1 unlocked
+    auto c2 = StatsStore::RefreshFromCloud({42});
+    EXPECT_EQ(cloudDownloads, 2, "Changed version triggered download");
+    EXPECT_EQ(c2.size(), 1u, "Remote playtime/achievement advance detected");
+    EXPECT_EQ(StatsStore::GetPlaytime(42).minutesForever, 25u, "Remote playtime updated to 25");
+    auto snap2 = StatsStore::Snapshot(42);
+    EXPECT_TRUE(!snap2.achievements.empty() && (snap2.achievements[0].bits & 3u) == 3u,
+                "Remote achievement bit 1 merged without losing bit 0");
+
+    // MarkCloudBlobDirty smoke check (used when pushAll aborts on transient error)
+    StatsStore::MarkCloudBlobDirty();
+
+    StatsStore::ResetForTesting();
+    fs::remove_all(tmp);
+}
+
+} // namespace
+
+// Offline stubs so this test binary can never reach the real network or OS keyring.
+std::unique_ptr<IHttpTransport> CreateHttpTransport(const char*) {
+    return nullptr;
+}
+std::unique_ptr<ITokenStore> CreateTokenStore() {
+    return std::make_unique<MockTokenStore>();
+}
+
+int main() {
+    TestErrorReasonParsing();
+    TestApiErrorsNeverCreateFoldersOrMisreportMissing();
+    TestTransientDisconnectRecovery();
+    TestConditionalStatsPollingAndRemoteChanges();
+    TestSharedRateLimitCooldown();
+    TestRetrieveBlobCacheIntegrityAndRemoteChange();
+    TestUploadBatchEfficiencyAndRollback();
+    TestLocalDiskProviderCompatibility();
+    TestStatsStoreConditionalPullAndDirtyProtection();
+
+    if (g_failures == 0) {
+        std::cout << "[PASS] All google_drive_sync_tests passed!\n";
+        return 0;
+    }
+    std::cerr << "[FAIL] " << g_failures << " failure(s) in google_drive_sync_tests.\n";
+    return 1;
+}

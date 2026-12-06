@@ -115,12 +115,17 @@ void CloudProviderBase::RecordApiSuccess() {
     m_consecutiveRateLimits.store(0, std::memory_order_relaxed);
 }
 
-void CloudProviderBase::SleepBackoffMs(int delayMs) const {
-    if (delayMs <= 0) return;
-    std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+bool CloudProviderBase::SleepBackoffMs(int delayMs) const {
+    if (delayMs <= 0) return !IsProviderShuttingDown();
+    std::unique_lock<std::mutex> lk(m_shutdownMtx);
+    bool interrupted = m_shutdownCv.wait_for(
+        lk, std::chrono::milliseconds(delayMs),
+        [this] { return m_shuttingDown.load(std::memory_order_acquire); });
+    return !interrupted;
 }
 
 void CloudProviderBase::ThrottleApiCall() {
+    if (IsProviderShuttingDown()) return;
     int overrideMs = m_minSpacingOverrideMs.load(std::memory_order_relaxed);
     uint64_t spacingMs = (uint64_t)(overrideMs >= 0 ? overrideMs : MinApiSpacingMs());
 
@@ -140,7 +145,7 @@ void CloudProviderBase::ThrottleApiCall() {
 
     uint64_t now = SteadyNowMs();
     if (now < desired) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(desired - now));
+        SleepBackoffMs((int)(desired - now));
     }
 }
 
@@ -313,20 +318,23 @@ HttpResp CloudProviderBase::ApiRequest(const char* method, const std::string& pa
 
     HttpResp lastResp;
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        if (IsProviderShuttingDown()) return lastResp;
         if (attempt > 0) {
             int delayMs = ComputeBackoffMs(attempt, &lastResp);
             if (delayMs > 0) {
                 LOG("%s Backoff %s %s: attempt %d, waiting %dms",
                     LogTag(), method, path.c_str(), attempt + 1, delayMs);
-                SleepBackoffMs(delayMs);
+                if (!SleepBackoffMs(delayMs)) return lastResp;
             }
         }
+        if (IsProviderShuttingDown()) return lastResp;
         auto token = GetAccessToken();
         if (token.empty()) {
             LOG("%s ApiRequest: no access token for %s %s", LogTag(), method, path.c_str());
             return {};
         }
         ThrottleApiCall();
+        if (IsProviderShuttingDown()) return lastResp;
         std::vector<std::string> hdrs = {"Authorization: Bearer " + token};
         if (!contentType.empty())
             hdrs.push_back("Content-Type: " + contentType);
@@ -380,6 +388,7 @@ HttpResp CloudProviderBase::ApiRequest(const char* method, const std::string& pa
 bool CloudProviderBase::InitForTesting(std::unique_ptr<IHttpTransport> transport,
                                        std::unique_ptr<ITokenStore> tokenStore,
                                        const std::string& tokenPath) {
+    m_shuttingDown.store(false, std::memory_order_release);
     m_tokenPath = tokenPath;
     m_transport = std::move(transport);
     m_tokenStore = std::move(tokenStore);
@@ -420,6 +429,7 @@ bool CloudProviderBase::InitSession(const std::string& tokenPath) {
 
 bool CloudProviderBase::Init(const std::string& configPath) {
     if (m_initialized) return true;
+    m_shuttingDown.store(false, std::memory_order_release);
     m_initialized = InitSession(configPath);
     if (m_initialized)
         LOG("%s Initialized (tokens: %s)", ProviderTag(), configPath.c_str());
@@ -429,6 +439,11 @@ bool CloudProviderBase::Init(const std::string& configPath) {
 }
 
 void CloudProviderBase::Shutdown() {
+    {
+        std::lock_guard<std::mutex> lk(m_shutdownMtx);
+        m_shuttingDown.store(true, std::memory_order_release);
+    }
+    m_shutdownCv.notify_all();
     m_initialized = false;
     // Transport stays alive until unique_ptr destructor (after inflight drain).
     LOG("%s Shutdown", ProviderTag());

@@ -155,6 +155,9 @@ protected:
     std::atomic<int> m_consecutiveRateLimits{0};
     std::atomic<int> m_minSpacingOverrideMs{-1};
     std::atomic<int> m_backoffBaseMs{1000};
+    std::atomic<bool> m_shuttingDown{false};
+    mutable std::mutex m_shutdownMtx;
+    mutable std::condition_variable m_shutdownCv;
     bool m_initialized = false;
     AuthFailureCallback m_authFailureCb;
 
@@ -168,7 +171,9 @@ protected:
     int ComputeBackoffMs(int attempt, const HttpUtil::HttpResp* resp = nullptr) const;
     void RecordRateLimit(const HttpUtil::HttpResp& resp);
     void RecordApiSuccess();
-    void SleepBackoffMs(int delayMs) const;
+    // Returns false if interrupted early by Shutdown().
+    bool SleepBackoffMs(int delayMs) const;
+    bool IsProviderShuttingDown() const { return m_shuttingDown.load(std::memory_order_acquire); }
     bool LoadTokens();
     bool SaveTokens();
     bool TokenValid() const;

@@ -1004,17 +1004,20 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::UploadOrUpdate(
 
     HttpResp r;
     for (int attempt = 0; attempt < 5; ++attempt) {
+        if (IsProviderShuttingDown()) return UploadStatus::Error;
         if (attempt > 0) {
             int delayMs = ComputeBackoffMs(attempt, &r);
             if (delayMs > 0) {
                 LOG("[GDrive] Upload backoff attempt %d, waiting %dms", attempt + 1, delayMs);
-                SleepBackoffMs(delayMs);
+                if (!SleepBackoffMs(delayMs)) return UploadStatus::Error;
             }
+            if (IsProviderShuttingDown()) return UploadStatus::Error;
             token = GetAccessToken();
             if (token.empty()) return UploadStatus::Error;
             uploadHdrs[0] = "Authorization: Bearer " + token;
         }
         ThrottleApiCall();
+        if (IsProviderShuttingDown()) return UploadStatus::Error;
         r = Request(method, "www.googleapis.com", path, body, uploadHdrs);
         if (r.tlsFailure) {
             LOG("[GDrive] Upload TLS failure for '%s', not retrying", name.c_str());
@@ -1082,18 +1085,21 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::ResumableUpload(
 
     HttpResp initResp;
     for (int attempt = 0; attempt < 5; ++attempt) {
+        if (IsProviderShuttingDown()) return UploadStatus::Error;
         if (attempt > 0) {
             int delayMs = ComputeBackoffMs(attempt, &initResp);
             if (delayMs > 0) {
                 LOG("[GDrive] Resumable init backoff attempt %d, waiting %dms",
                     attempt + 1, delayMs);
-                SleepBackoffMs(delayMs);
+                if (!SleepBackoffMs(delayMs)) return UploadStatus::Error;
             }
+            if (IsProviderShuttingDown()) return UploadStatus::Error;
             token = GetAccessToken();
             if (token.empty()) return UploadStatus::Error;
             initHdrs[0] = "Authorization: Bearer " + token;
         }
         ThrottleApiCall();
+        if (IsProviderShuttingDown()) return UploadStatus::Error;
         initResp = Request(method, "www.googleapis.com", initPath, metaJson, initHdrs);
         if (initResp.tlsFailure) {
             LOG("[GDrive] Resumable init TLS failure for '%s', not retrying", name.c_str());
@@ -1141,11 +1147,13 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::ResumableUpload(
 
     HttpResp dataResp;
     for (int attempt = 0; attempt < 5; ++attempt) {
+        if (IsProviderShuttingDown()) return UploadStatus::Error;
         if (attempt > 0) {
             int delayMs = ComputeBackoffMs(attempt, &dataResp);
-            if (delayMs > 0) SleepBackoffMs(delayMs);
+            if (delayMs > 0 && !SleepBackoffMs(delayMs)) return UploadStatus::Error;
         }
         ThrottleApiCall();
+        if (IsProviderShuttingDown()) return UploadStatus::Error;
         dataResp = RequestUrl("PUT", sessionUrl, dataBody, dataHdrs);
         if (dataResp.tlsFailure) {
             LOG("[GDrive] Resumable upload TLS failure for '%s', not retrying", name.c_str());

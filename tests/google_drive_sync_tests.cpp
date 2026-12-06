@@ -3,6 +3,9 @@
 // Runs completely offline against an in-memory mock Drive v3 HTTP transport.
 
 #include "google_drive_provider.h"
+#include "onedrive_provider.h"
+#include "s3_provider.h"
+#include "r2_provider.h"
 #include "local_disk_provider.h"
 #include "cloud_storage.h"
 #include "cloud_work_queue.h"
@@ -920,14 +923,348 @@ void TestStatsStoreConditionalPullAndDirtyProtection() {
     fs::remove_all(tmp);
 }
 
+// ── Test 10: Shutdown interrupts long shared cooldowns immediately (<500ms) ──
+void TestShutdownInterruptsCooldownImmediately() {
+    MockDriveServer srv;
+    srv.seedFile({"CloudRedirect", "100", "200"}, "a.txt", "aaa");
+    auto prov = MakeTestProvider(srv, /*minSpacingMs=*/0, /*backoffBaseMs=*/10000);
+    std::vector<uint8_t> warm;
+    EXPECT_TRUE(prov->Download("100/200/a.txt", warm), "warm a.txt");
+
+    // Force 429 with Retry-After: 10 so thread enters a 10s shared cooldown
+    srv.transientFailuresRemaining = 5;
+    srv.transientFailureStatus = 429;
+    srv.retryAfterHeader = "10";
+
+    auto t0 = std::chrono::steady_clock::now();
+    std::thread caller([&]() {
+        std::vector<uint8_t> out;
+        prov->DownloadWithStatus("100/200/a.txt", out);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    prov->Shutdown();
+    caller.join();
+    auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    EXPECT_TRUE(elapsedMs < 500,
+                "CloudProviderBase::Shutdown must interrupt a 10s rate-limit cooldown immediately");
+
+    // Also verify CloudWorkQueue::Shutdown wakes workers paused in long shared backoff
+    MockDriveServer srv2;
+    srv2.force403OnList = true;
+    srv2.force403Reason = "insufficientFilePermissions"; // fail fast on 1st attempt
+    auto prov2 = MakeTestProvider(srv2, /*minSpacingMs=*/0, /*backoffBaseMs=*/0);
+    CloudWorkQueue::SetRetryBackoffUnitMs(5000); // 10s shared worker backoff after failure
+    CloudWorkQueue::SetWorkerThreadCount(2);
+    CloudWorkQueue::Init(prov2.get(), [](const std::string&) {});
+
+    CloudWorkQueue::WorkItem wi;
+    wi.type = CloudWorkQueue::WorkItem::Upload;
+    wi.cloudPath = "100/200/blobs/slow_backoff.sav";
+    wi.data = {'x'};
+    CloudWorkQueue::EnqueueWork(std::move(wi));
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+    auto q0 = std::chrono::steady_clock::now();
+    CloudWorkQueue::Shutdown();
+    auto qMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - q0).count();
+    EXPECT_TRUE(qMs < 500,
+                "CloudWorkQueue::Shutdown must not block on 10s shared worker backoff");
+    CloudWorkQueue::SetRetryBackoffUnitMs(0);
+}
+
+// ── Test 11: OneDriveProvider behavioral compatibility (Upload/Download/404/429) ──
+class MockOneDriveTransport : public IHttpTransport {
+public:
+    std::mutex mtx;
+    std::map<std::string, std::string> files; // path -> bytes
+    int fail429Remaining = 0;
+    bool force500 = false;
+
+    bool Init() override { m_ready = true; return true; }
+    void Shutdown() override { m_ready = false; }
+    bool IsReady() const override { return m_ready; }
+
+    HttpUtil::HttpResp Request(const char* method, const char*,
+                               const std::string& path,
+                               const std::string& body,
+                               const std::vector<std::string>&) override {
+        std::lock_guard<std::mutex> lk(mtx);
+        HttpUtil::HttpResp r;
+        if (force500) { r.status = 500; return r; }
+        if (fail429Remaining > 0) {
+            --fail429Remaining;
+            r.status = 429;
+            return r;
+        }
+        std::string m(method);
+        std::string key = NormalizeKey(path);
+        if (m == "PUT" && path.find(":/content") != std::string::npos) {
+            files[key] = body;
+            filesById["od_1"] = body;
+            r.status = 200;
+            r.body = "{\"id\":\"od_1\"}";
+            return r;
+        }
+        if (m == "GET") {
+            auto it = files.find(key);
+            if (it == files.end()) { r.status = 404; return r; }
+            r.status = 200;
+            r.body = "{\"id\":\"od_1\",\"size\":" + std::to_string(it->second.size()) + "}";
+            return r;
+        }
+        if (m == "DELETE") {
+            files.erase(key);
+            r.status = 204;
+            return r;
+        }
+        r.status = 400;
+        return r;
+    }
+
+    HttpUtil::HttpResp RequestUrl(const char* method, const std::string& fullUrl,
+                                  const std::string& body,
+                                  const std::vector<std::string>& hdrs) override {
+        // Strip scheme + host to extract path+query for the in-memory S3 handler.
+        std::string path = fullUrl;
+        size_t schemePos = path.find("://");
+        if (schemePos != std::string::npos) {
+            size_t slash = path.find('/', schemePos + 3);
+            path = (slash != std::string::npos) ? path.substr(slash) : "/";
+        }
+        return Request(method, "", path, body, hdrs);
+    }
+
+    HttpUtil::HttpResp AuthenticatedGetWithRedirect(const std::string&,
+                                                    const std::string& path,
+                                                    const std::string&) override {
+        std::lock_guard<std::mutex> lk(mtx);
+        HttpUtil::HttpResp r;
+        if (force500) { r.status = 500; return r; }
+        auto idPos = path.find("/items/");
+        if (idPos != std::string::npos) {
+            size_t start = idPos + 7;
+            size_t slash = path.find('/', start);
+            std::string id = (slash != std::string::npos) ? path.substr(start, slash - start) : path.substr(start);
+            auto it = filesById.find(id);
+            if (it == filesById.end()) { r.status = 404; return r; }
+            r.status = 200;
+            r.body = it->second;
+            return r;
+        }
+        auto it = files.find(NormalizeKey(path));
+        if (it == files.end()) { r.status = 404; return r; }
+        r.status = 200;
+        r.body = it->second;
+        return r;
+    }
+
+    std::map<std::string, std::string> filesById;
+
+private:
+    static std::string NormalizeKey(const std::string& path) {
+        size_t pos = path.find("/root:/");
+        if (pos == std::string::npos) return path;
+        std::string sub = path.substr(pos + 7);
+        size_t colon = sub.find(':');
+        if (colon != std::string::npos) sub = sub.substr(0, colon);
+        return sub;
+    }
+    bool m_ready = false;
+};
+
+void TestOneDriveBehavioralCompatibility() {
+    auto transport = std::make_unique<MockOneDriveTransport>();
+    MockOneDriveTransport* raw = transport.get();
+
+    OneDriveProvider od;
+    EXPECT_TRUE(od.InitForTesting(std::move(transport), std::make_unique<MockTokenStore>()),
+                "OneDrive InitForTesting succeeds");
+    od.SetTimingForTesting(0, 0);
+
+    // Upload + DownloadWithStatus + DownloadIfModified
+    std::string payload = "onedrive-save-bytes";
+    EXPECT_TRUE(od.Upload("1/2/slot.sav",
+                          reinterpret_cast<const uint8_t*>(payload.data()), payload.size()),
+                "OneDrive Upload succeeds");
+
+    std::vector<uint8_t> out;
+    auto st = od.DownloadWithStatus("1/2/slot.sav", out);
+    EXPECT_TRUE(st == ICloudProvider::DownloadStatus::Ok, "OneDrive DownloadWithStatus Ok");
+    EXPECT_EQ(std::string(out.begin(), out.end()), payload, "OneDrive payload matches");
+
+    std::string ver;
+    auto cst = od.DownloadIfModified("1/2/slot.sav", "any", out, ver);
+    EXPECT_TRUE(cst == ICloudProvider::ConditionalDownloadStatus::Ok,
+                "OneDrive default DownloadIfModified downloads cleanly");
+
+    // Confirmed 404 -> Missing
+    auto miss = od.DownloadWithStatus("1/2/absent.sav", out);
+    EXPECT_TRUE(miss == ICloudProvider::DownloadStatus::Missing,
+                "OneDrive DownloadWithStatus reports Missing on 404");
+
+    // 429 retry recovery on CheckExists
+    raw->fail429Remaining = 2;
+    EXPECT_TRUE(od.CheckExists("1/2/slot.sav") == ICloudProvider::ExistsStatus::Exists,
+                "OneDrive CheckExists recovers from 429");
+
+    // 500 error -> Error (not Missing)
+    raw->force500 = true;
+    auto err = od.DownloadWithStatus("1/2/slot.sav", out);
+    EXPECT_TRUE(err == ICloudProvider::DownloadStatus::Error,
+                "OneDrive DownloadWithStatus reports Error on HTTP 500");
+    raw->force500 = false;
+
+    od.Shutdown();
+}
+
+// ── Test 12: S3Provider & R2Provider behavioral compatibility ──
+struct MockS3Store {
+    std::mutex mtx;
+    std::map<std::string, std::string> objects;
+    int forceStatus = 0;
+};
+
+static MockS3Store* g_mockS3 = nullptr;
+static std::string g_mockTokenJsonOverride;
+
+class MockS3Transport : public IHttpTransport {
+public:
+    bool Init() override { m_ready = true; return true; }
+    void Shutdown() override { m_ready = false; }
+    bool IsReady() const override { return m_ready; }
+    HttpUtil::HttpResp Request(const char* method, const char*,
+                               const std::string& path,
+                               const std::string& body,
+                               const std::vector<std::string>&) override {
+        HttpUtil::HttpResp r;
+        if (!g_mockS3) { r.status = 500; return r; }
+        std::lock_guard<std::mutex> lk(g_mockS3->mtx);
+        if (g_mockS3->forceStatus != 0) { r.status = g_mockS3->forceStatus; return r; }
+        std::string m(method);
+        if (m == "GET" && path.find("?versioning") != std::string::npos) {
+            r.status = 200;
+            r.body = "<VersioningConfiguration/>";
+            return r;
+        }
+        std::string key = path;
+        size_t q = key.find('?');
+        if (q != std::string::npos) key = key.substr(0, q);
+        if (m == "PUT") {
+            g_mockS3->objects[key] = body;
+            r.status = 200;
+            return r;
+        }
+        if (m == "GET") {
+            auto it = g_mockS3->objects.find(key);
+            if (it == g_mockS3->objects.end()) { r.status = 404; return r; }
+            r.status = 200;
+            r.body = it->second;
+            return r;
+        }
+        if (m == "HEAD") {
+            r.status = g_mockS3->objects.count(key) ? 200 : 404;
+            return r;
+        }
+        if (m == "DELETE") {
+            g_mockS3->objects.erase(key);
+            r.status = 204;
+            return r;
+        }
+        r.status = 400;
+        return r;
+    }
+    HttpUtil::HttpResp RequestUrl(const char* method, const std::string& fullUrl,
+                                  const std::string& body,
+                                  const std::vector<std::string>& hdrs) override {
+        // Strip scheme + host to extract path+query for the in-memory S3 handler.
+        std::string path = fullUrl;
+        size_t schemePos = path.find("://");
+        if (schemePos != std::string::npos) {
+            size_t slash = path.find('/', schemePos + 3);
+            path = (slash != std::string::npos) ? path.substr(slash) : "/";
+        }
+        return Request(method, "", path, body, hdrs);
+    }
+    HttpUtil::HttpResp AuthenticatedGetWithRedirect(const std::string&, const std::string&,
+                                                    const std::string&) override { return {}; }
+private:
+    bool m_ready = false;
+};
+
+void VerifyS3StyleProvider(ICloudProvider& prov, const char* label,
+                           const std::string& credsJson) {
+    MockS3Store s3;
+    g_mockS3 = &s3;
+    g_mockTokenJsonOverride = credsJson;
+
+    EXPECT_TRUE(prov.Init("mock_s3_creds.json"), std::string(label) + " Init succeeds");
+
+    std::vector<uint8_t> out;
+    EXPECT_TRUE(prov.DownloadWithStatus("1/2/missing.sav", out) == ICloudProvider::DownloadStatus::Missing,
+                std::string(label) + " DownloadWithStatus reports Missing on 404");
+
+    std::string payload = std::string("payload-") + label;
+    EXPECT_TRUE(prov.Upload("1/2/save.sav",
+                            reinterpret_cast<const uint8_t*>(payload.data()), payload.size()),
+                std::string(label) + " Upload succeeds");
+    EXPECT_TRUE(prov.CheckExists("1/2/save.sav") == ICloudProvider::ExistsStatus::Exists,
+                std::string(label) + " CheckExists returns Exists");
+
+    std::string ver;
+    auto cst = prov.DownloadIfModified("1/2/save.sav", "v0", out, ver);
+    EXPECT_TRUE(cst == ICloudProvider::ConditionalDownloadStatus::Ok,
+                std::string(label) + " DownloadIfModified succeeds");
+    EXPECT_EQ(std::string(out.begin(), out.end()), payload,
+              std::string(label) + " downloaded payload matches");
+
+    s3.forceStatus = 403;
+    EXPECT_TRUE(prov.DownloadWithStatus("1/2/save.sav", out) == ICloudProvider::DownloadStatus::Error,
+                std::string(label) + " DownloadWithStatus reports Error on HTTP 403");
+    s3.forceStatus = 0;
+
+    EXPECT_TRUE(prov.Remove("1/2/save.sav"), std::string(label) + " Remove succeeds");
+    EXPECT_TRUE(prov.CheckExists("1/2/save.sav") == ICloudProvider::ExistsStatus::Missing,
+                std::string(label) + " CheckExists returns Missing after Remove");
+
+    prov.Shutdown();
+    g_mockS3 = nullptr;
+    g_mockTokenJsonOverride.clear();
+}
+
+void TestS3AndR2BehavioralCompatibility() {
+    S3Provider s3;
+    VerifyS3StyleProvider(
+        s3, "S3Provider",
+        "{\"access_key_id\":\"AKIA_TEST\",\"secret_access_key\":\"SECRET_TEST\","
+        "\"bucket\":\"cr-saves\",\"endpoint\":\"s3.us-east-1.amazonaws.com\",\"region\":\"us-east-1\"}");
+
+    R2Provider r2;
+    VerifyS3StyleProvider(
+        r2, "R2Provider",
+        "{\"account_id\":\"0123456789abcdef0123456789abcdef\",\"access_key_id\":\"R2_KEY\",\"secret_access_key\":\"R2_SECRET\","
+        "\"bucket\":\"cr-r2-saves\"}");
+}
+
 } // namespace
 
 // Offline stubs so this test binary can never reach the real network or OS keyring.
 std::unique_ptr<IHttpTransport> CreateHttpTransport(const char*) {
+    if (g_mockS3) return std::make_unique<MockS3Transport>();
     return nullptr;
 }
 std::unique_ptr<ITokenStore> CreateTokenStore() {
-    return std::make_unique<MockTokenStore>();
+    class OverrideTokenStore : public ITokenStore {
+    public:
+        std::string Read(const std::string&) override {
+            if (!g_mockTokenJsonOverride.empty()) return g_mockTokenJsonOverride;
+            return "{\"access_token\":\"test_access_tok\",\"refresh_token\":\"test_refresh_tok\",\"expires_at\":4102444800}";
+        }
+        bool Write(const std::string&, const std::string&) override { return true; }
+        bool IsEncryptionAvailable() const override { return true; }
+    };
+    return std::make_unique<OverrideTokenStore>();
 }
 
 int main() {
@@ -940,6 +1277,9 @@ int main() {
     TestUploadBatchEfficiencyAndRollback();
     TestLocalDiskProviderCompatibility();
     TestStatsStoreConditionalPullAndDirtyProtection();
+    TestShutdownInterruptsCooldownImmediately();
+    TestOneDriveBehavioralCompatibility();
+    TestS3AndR2BehavioralCompatibility();
 
     if (g_failures == 0) {
         std::cout << "[PASS] All google_drive_sync_tests passed!\n";

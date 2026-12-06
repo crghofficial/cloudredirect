@@ -94,57 +94,123 @@ static uintptr_t ResolveServiceTransportVtable() {
 }
 
 // ── Global engine pointer ─────────────────────────────────────────────
-// Approach: FlushAppMinutesPlayed at +0x09 loads g_pCSteamEngine via
-// `mov rax, cs:[rip+disp]`. We can also scan for `lea rcx/rbx, [reg+0xE68]`
-// (CAppInfoCache offset) and backwalk to the preceding mov from global.
-// The CAppInfoCache approach is more generic and doesn't depend on any
-// single function existing.
+// The CAppInfoCache offset inside CSteamEngine moves between Steam builds
+// (0xE68 on 1788652215, 0x1208 on 1792618285), so it is not hardcoded.
+//   1. Every `call GetAppInfo` is preceded by `lea rcx, [reg+off]` (this =
+//      engine+off). The most common `off` among those call sites is the offset.
+//   2. Every `lea reg, [reg+off]` in .text is preceded by `mov reg, [rip+g]`
+//      loading g_pCSteamEngine. The most common `g` in .data is the global.
+// Both steps are majority votes with minimum thresholds; if either is
+// ambiguous the resolver reports failure rather than guessing.
 
-static uintptr_t ResolveGlobalEngine(uintptr_t scBase) {
-    // Strategy A: scan for `lea rcx, [reg+0xE68]` pattern (CAppInfoCache offset)
-    // Pattern bytes: 48 8D 89 68 0E 00 00 (lea rcx,[rcx+0xE68])
-    //           or:  48 8D 8B 68 0E 00 00 (lea rcx,[rbx+0xE68])
-    // ModR/M byte 89=rcx+rcx, 8B=rcx+rbx, 8F=rcx+rdi, 8E=rcx+rsi
-    // We use wildcard on the ModR/M to catch any source register:
-    //   48 8D ?? 68 0E 00 00  where byte[2] & 0xC7 == 0x81 (disp32 + base reg)
-    // Actually simpler: the 4-byte immediate 68 0E 00 00 (=0xE68) is distinctive.
+static uintptr_t ResolveGetSection();
+static uintptr_t ResolveGetAppInfo(uintptr_t getSectionAddr);
 
-    // Scan for any `lea reg, [reg + 0x00000E68]` -- 7-byte form with disp32
-    // The full pattern is: REX 8D ModRM disp32
-    // REX = 48 or 4C; opcode = 8D; ModRM & 0xC0 == 0x80 (mod=10 = disp32)
-    // and disp = 0x00000E68.
-    const auto* text = reinterpret_cast<const uint8_t*>(SigScanner::GetTextBase());
-    size_t textSize = SigScanner::GetTextSize();
+static constexpr int kMinVotes = 3;
 
+// Fixed-size vote tally (no destructors, so it can live in __try functions).
+struct VoteTally {
+    static constexpr int kSlots = 16;
+    uintptr_t key[kSlots] = {};
+    int       count[kSlots] = {};
+    int       used = 0;
+    int       total = 0;
+
+    void Add(uintptr_t k) {
+        ++total;
+        for (int i = 0; i < used; ++i)
+            if (key[i] == k) { ++count[i]; return; }
+        if (used < kSlots) { key[used] = k; count[used++] = 1; }
+    }
+    int Best(uintptr_t& outKey) const {
+        int best = 0;
+        for (int i = 0; i < used; ++i)
+            if (count[i] > best) { best = count[i]; outKey = key[i]; }
+        return best;
+    }
+};
+
+static uintptr_t ResolveGlobalEngine(uintptr_t scBase, uintptr_t getAppInfoAddr,
+                                     uint32_t& outCacheOffset) {
+    outCacheOffset = 0;
+    if (!getAppInfoAddr) {
+        LOG("[Resolver] GlobalEngine: GetAppInfo unresolved, cannot derive CAppInfoCache offset");
+        return 0;
+    }
+
+    const uintptr_t textBase = SigScanner::GetTextBase();
+    const auto* text = reinterpret_cast<const uint8_t*>(textBase);
+    const size_t textSize = SigScanner::GetTextSize();
+
+    // Step 1: CAppInfoCache offset from `lea rcx,[reg+disp32]; call GetAppInfo`.
+    uint32_t offset = 0;
+    {
+        VoteTally votes;
+        int calls = 0;
+        __try {
+            for (size_t i = 7; i + 5 <= textSize; ++i) {
+                if (text[i] != 0xE8) continue;
+                int32_t rel = *reinterpret_cast<const int32_t*>(text + i + 1);
+                if (textBase + i + 5 + rel != getAppInfoAddr) continue;
+                ++calls;
+                const uint8_t* l = text + i - 7;
+                // REX.W (+B) 8D, ModRM mod=10 reg=rcx, disp32
+                if ((l[0] == 0x48 || l[0] == 0x49) && l[1] == 0x8D && (l[2] & 0xF8) == 0x88) {
+                    int32_t d = *reinterpret_cast<const int32_t*>(l + 3);
+                    if (d > 0) votes.Add((uintptr_t)d);
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+
+        uintptr_t bestOff = 0;
+        int best = votes.Best(bestOff);
+        if (best < kMinVotes || best * 2 < votes.total) {
+            LOG("[Resolver] GlobalEngine: ambiguous CAppInfoCache offset "
+                "(calls=%d, lea votes=%d, best=%d)", calls, votes.total, best);
+            return 0;
+        }
+        offset = (uint32_t)bestOff;
+        LOG("[Resolver] CAppInfoCache offset 0x%X via GetAppInfo callers (%d/%d lea votes, %d calls)",
+            offset, best, votes.total, calls);
+    }
+
+    // Step 2: engine global from `mov reg,[rip+g]; ...; lea reg,[reg+offset]`.
+    VoteTally globals;
+    int sites = 0;
     __try {
         for (size_t i = 0; i + 7 <= textSize; ++i) {
-            if ((text[i] == 0x48 || text[i] == 0x4C) && text[i+1] == 0x8D &&
-                (text[i+2] & 0xC0) == 0x80) {
-                // Check disp32 == 0xE68
-                int32_t disp = *reinterpret_cast<const int32_t*>(text + i + 3);
-                if (disp != 0xE68) continue;
+            if ((text[i] != 0x48 && text[i] != 0x4C) || text[i+1] != 0x8D ||
+                (text[i+2] & 0xC0) != 0x80)
+                continue;
+            if (*reinterpret_cast<const int32_t*>(text + i + 3) != (int32_t)offset) continue;
+            ++sites;
 
-                uintptr_t leaAddr = SigScanner::GetTextBase() + i;
-
-                // Walk backward up to 40 bytes looking for `mov reg, [rip+disp]`
-                for (int back = 7; back <= 40; ++back) {
-                    uintptr_t candidate = leaAddr - back;
-                    if (candidate < SigScanner::GetTextBase()) break;
-                    uintptr_t global = SigScanner::DecodeRipRelMov(candidate);
-                    if (global && global >= SigScanner::GetDataBase() &&
-                        global < SigScanner::GetDataBase() + SigScanner::GetDataSize()) {
-                        LOG("[Resolver] GlobalEngine @ %p (RVA 0x%llX) via lea+0xE68 backwalk",
-                            (void*)global, (uint64_t)(global - scBase));
-                        return global;
-                    }
+            uintptr_t leaAddr = textBase + i;
+            for (int back = 7; back <= 40; ++back) {
+                uintptr_t candidate = leaAddr - back;
+                if (candidate < textBase) break;
+                uintptr_t global = SigScanner::DecodeRipRelMov(candidate);
+                if (global && global >= SigScanner::GetDataBase() &&
+                    global < SigScanner::GetDataBase() + SigScanner::GetDataSize()) {
+                    globals.Add(global);
+                    break;
                 }
-                // Try next lea+0xE68 occurrence if backwalk failed
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 
-    LOG("[Resolver] GlobalEngine: all strategies failed");
-    return 0;
+    uintptr_t bestGlobal = 0;
+    int best = globals.Best(bestGlobal);
+    if (best < kMinVotes || best * 3 < globals.total * 2) {
+        LOG("[Resolver] GlobalEngine: ambiguous global for lea+0x%X "
+            "(sites=%d, resolved=%d, best=%d)", offset, sites, globals.total, best);
+        return 0;
+    }
+
+    outCacheOffset = offset;
+    LOG("[Resolver] GlobalEngine @ %p (RVA 0x%llX) via lea+0x%X backwalk (%d/%d sites)",
+        (void*)bestGlobal, (uint64_t)(bestGlobal - scBase), offset, best, sites);
+    return bestGlobal;
 }
 
 // ── Protobuf helpers ──────────────────────────────────────────────────
@@ -455,7 +521,62 @@ static uintptr_t ResolveKvGetUint64(uintptr_t /*kvFindKeyAddr*/) {
 // ── GetAppInfo, GetSection, ReadConfigU64 ─────────────────────────────
 // GetAppInfo has a distinctive prologue: mov r8d,[rcx+68h]; mov r9d,edx; cmp r8d,0FFFFFFFFh
 //   44 8B 41 68  44 8B CA  41 83 F8 FF
-static uintptr_t ResolveGetAppInfo() {
+// The field displacement in the first instruction moves between builds
+// (0x68 up to 1792618285, 0x28 in 1794536281), so the shape is checked with it
+// wildcarded. The wildcarded shape alone is not unique in .text.
+static bool LooksLikeGetAppInfo(uintptr_t fn) {
+    if (!fn) return false;
+    bool ok = false;
+    __try {
+        const auto* p = reinterpret_cast<const uint8_t*>(fn);
+        ok = p[0] == 0x44 && p[1] == 0x8B && p[2] == 0x41 && (p[3] & 3) == 0 &&
+             p[4] == 0x44 && p[5] == 0x8B && p[6] == 0xCA &&
+             p[7] == 0x41 && p[8] == 0x83 && p[9] == 0xF8 && p[10] == 0xFF;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return ok;
+}
+
+// Fallback: AppInfo accessors call GetAppInfo and pass the result straight to
+// GetSection: `call GetAppInfo; test rax,rax; jz ..; mov edx,..; mov rcx,rax;
+// call GetSection`. Vote over the call preceding each GetSection call site.
+static uintptr_t ResolveGetAppInfoViaGetSection(uintptr_t getSectionAddr) {
+    if (!getSectionAddr) return 0;
+    const uintptr_t textBase = SigScanner::GetTextBase();
+    const auto* text = reinterpret_cast<const uint8_t*>(textBase);
+    const size_t textSize = SigScanner::GetTextSize();
+
+    VoteTally votes;
+    int sites = 0;
+    __try {
+        for (size_t i = 32; i + 5 <= textSize; ++i) {
+            if (text[i] != 0xE8) continue;
+            int32_t rel = *reinterpret_cast<const int32_t*>(text + i + 1);
+            if (textBase + i + 5 + rel != getSectionAddr) continue;
+            ++sites;
+            // Nearest preceding call within 32 bytes.
+            for (size_t back = 5; back <= 32; ++back) {
+                size_t j = i - back;
+                if (text[j] != 0xE8) continue;
+                int32_t r2 = *reinterpret_cast<const int32_t*>(text + j + 1);
+                uintptr_t target = textBase + j + 5 + r2;
+                if (LooksLikeGetAppInfo(target)) { votes.Add(target); break; }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+
+    uintptr_t best = 0;
+    int n = votes.Best(best);
+    if (n < kMinVotes || n * 2 < votes.total) {
+        LOG("[Resolver] GetAppInfo: ambiguous via GetSection callers (sites=%d, votes=%d, best=%d)",
+            sites, votes.total, n);
+        return 0;
+    }
+    LOG("[Resolver] GetAppInfo @ %p (RVA 0x%llX) via GetSection callers (%d/%d votes, %d sites)",
+        (void*)best, (uint64_t)(best - SigScanner::GetImageBase()), n, votes.total, sites);
+    return best;
+}
+
+static uintptr_t ResolveGetAppInfo(uintptr_t getSectionAddr) {
     static const uint8_t pat[] = {
         0x44, 0x8B, 0x41, 0x68,       // mov r8d, [rcx+68h]
         0x44, 0x8B, 0xCA,             // mov r9d, edx
@@ -464,12 +585,13 @@ static uintptr_t ResolveGetAppInfo() {
     static const char mask[] = "xxxxxxxxxxx";
 
     uintptr_t result = SigScanner::FindPattern(pat, mask, 11);
-    if (result)
+    if (result) {
         LOG("[Resolver] GetAppInfo @ %p (RVA 0x%llX) via signature",
             (void*)result, (uint64_t)(result - SigScanner::GetImageBase()));
-    else
-        LOG("[Resolver] GetAppInfo: signature not found");
-    return result;
+        return result;
+    }
+    LOG("[Resolver] GetAppInfo: signature not found, trying GetSection callers");
+    return ResolveGetAppInfoViaGetSection(getSectionAddr);
 }
 
 // GetSection: sub rsp,28h; lea eax,[edx-2]; cmp eax,12h
@@ -492,7 +614,7 @@ static uintptr_t ResolveGetSection() {
 }
 
 // ReadConfigU64: same prologue as an overload; take the last match after GetAppInfo.
-static uintptr_t ResolveReadConfigU64(uintptr_t getAppInfoAddr) {
+static uintptr_t ResolveReadConfigU64(uintptr_t getAppInfoAddr, uintptr_t getSectionAddr) {
     static const uint8_t pat[] = {
         0x48, 0x89, 0x5C, 0x24, 0x08, // mov [rsp+8], rbx
         0x57,                          // push rdi
@@ -513,18 +635,25 @@ static uintptr_t ResolveReadConfigU64(uintptr_t getAppInfoAddr) {
         return result;
     }
 
-    // Scan forward from GetAppInfo; take the last match in the window.
+    // Scan forward from GetAppInfo. Prefer the match whose first call is
+    // GetAppInfo and second is GetSection; otherwise take the last match.
     uintptr_t scanStart = getAppInfoAddr + 0x80;
     size_t scanSize = 0x2000;
     uintptr_t result = 0;
+    uintptr_t anchored = 0;
     uintptr_t pos = scanStart;
     while (pos < scanStart + scanSize) {
         size_t remaining = scanStart + scanSize - pos;
         uintptr_t hit = SigScanner::FindPatternInRange(pos, remaining, pat, mask, 16);
         if (!hit) break;
         result = hit; // keep the last match
+        if (!anchored && getSectionAddr &&
+            FindNthCallTarget(hit, 0x40, 1) == getAppInfoAddr &&
+            FindNthCallTarget(hit, 0x40, 2) == getSectionAddr)
+            anchored = hit;
         pos = hit + 16;
     }
+    if (anchored) result = anchored;
     if (result)
         LOG("[Resolver] ReadConfigU64 @ %p (RVA 0x%llX) via proximity to GetAppInfo",
             (void*)result, (uint64_t)(result - SigScanner::GetImageBase()));
@@ -590,6 +719,79 @@ static uintptr_t ResolveJobCurGlobal() {
 
 // ── Main resolver entry point ─────────────────────────────────────────
 
+// ── CProtoBufMsgBase ctor/dtor fallback ───────────────────────────────
+// Every function that installs the CProtoBufMsgBase vtable (`lea rax, vt;
+// mov [reg], rax`) is one of: the default ctor (sets a dword field to -1
+// with a C7 store), the (this, emsg, int) ctor (`or edx, 80000000h` and a
+// store of r8d to body+8), another ctor variant (`or edx, 80000000h` with r8
+// kept as a pointer), or the dtor (none of these).
+static bool BytesContain(const uint8_t* p, size_t n, const uint8_t* needle, size_t m) {
+    for (size_t i = 0; i + m <= n; ++i)
+        if (memcmp(p + i, needle, m) == 0) return true;
+    return false;
+}
+
+static void ResolveProtoBufMsgBaseFallback(ResolvedAddrs& r, uintptr_t steamClientBase) {
+    uintptr_t baseMsgVtable = SigScanner::ResolveVtableByRtti(".?AVCProtoBufMsgBase@@");
+    if (!baseMsgVtable) return;
+
+    const uintptr_t textBase = SigScanner::GetTextBase();
+    const auto* text = reinterpret_cast<const uint8_t*>(textBase);
+    const size_t textSize = SigScanner::GetTextSize();
+    static const uint8_t orProto[] = { 0x81, 0xCA, 0x00, 0x00, 0x00, 0x80 };
+    const uint8_t intField = static_cast<uint8_t>(r.pbMsgOffBody + 8);
+
+    uintptr_t ctor = 0, dtor = 0;
+    int ctorHits = 0, dtorHits = 0;
+    __try {
+        for (size_t i = 0x40; i + 10 <= textSize; ++i) {
+            if (text[i] != 0x48 || text[i+1] != 0x8D || text[i+2] != 0x05) continue;
+            if (textBase + i + 7 + *reinterpret_cast<const int32_t*>(text + i + 3) != baseMsgVtable)
+                continue;
+            uintptr_t fn = 0;
+            for (int back = 0; back <= 0x40; ++back) {
+                if (SigScanner::LooksLikeFunctionStart(textBase + i - back)) { fn = textBase + i - back; break; }
+            }
+            if (!fn) continue;
+            const auto* f = reinterpret_cast<const uint8_t*>(fn);
+            const size_t span = (textBase + i - fn) + 0x50;
+
+            bool hasOr = BytesContain(f, span, orProto, sizeof(orProto));
+            bool keepsR8Ptr = false, storesInt = false, setsMinusOne = false;
+            for (size_t k = 0; k + 7 <= span; ++k) {
+                // mov rsi, r8 (49 8B F0) -> third arg is a pointer, not the int ctor
+                if (f[k] == 0x49 && f[k+1] == 0x8B && f[k+2] == 0xF0) keepsR8Ptr = true;
+                // mov [rcx|rdi+intField], r8d (44 89 41/47 XX)
+                if (f[k] == 0x44 && f[k+1] == 0x89 && (f[k+2] == 0x41 || f[k+2] == 0x47) &&
+                    f[k+3] == intField) storesInt = true;
+                // mov dword [rcx|rdi+XX], -1
+                if (f[k] == 0xC7 && (f[k+1] == 0x41 || f[k+1] == 0x47) &&
+                    *reinterpret_cast<const int32_t*>(f + k + 3) == -1) setsMinusOne = true;
+            }
+            if (hasOr && storesInt && !keepsR8Ptr) {
+                if (fn != ctor) { ++ctorHits; ctor = fn; }
+            } else if (!hasOr && !setsMinusOne && (textBase + i - fn) <= 0x20) {
+                if (fn != dtor) { ++dtorHits; dtor = fn; }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return; }
+
+    if (!r.pbMsgCtor && ctorHits == 1) {
+        r.pbMsgCtor = ctor;
+        LOG("[Resolver] PbMsgCtor @ %p (RVA 0x%llX) via vtable-store classification",
+            (void*)ctor, (uint64_t)(ctor - steamClientBase));
+    } else if (!r.pbMsgCtor) {
+        LOG("[Resolver] PbMsgCtor: fallback ambiguous (%d candidates)", ctorHits);
+    }
+    if (!r.pbMsgCleanup && dtorHits == 1) {
+        r.pbMsgCleanup = dtor;
+        LOG("[Resolver] PbMsgCleanup @ %p (RVA 0x%llX) via vtable-store classification",
+            (void*)dtor, (uint64_t)(dtor - steamClientBase));
+    } else if (!r.pbMsgCleanup) {
+        LOG("[Resolver] PbMsgCleanup: fallback ambiguous (%d candidates)", dtorHits);
+    }
+}
+
 ResolvedAddrs Resolve(uintptr_t steamClientBase) {
     ResolvedAddrs r = {};
     memset(&r, 0, sizeof(r));
@@ -605,8 +807,10 @@ ResolvedAddrs Resolve(uintptr_t steamClientBase) {
     r.ccmInterfaceVtable = ResolveCCMInterfaceVtable();
     r.serviceTransportVtable = ResolveServiceTransportVtable();
 
-    // Phase 2: Global engine pointer
-    r.globalEngine = ResolveGlobalEngine(steamClientBase);
+    // Phase 2: Global engine pointer (needs GetAppInfo to derive the CAppInfoCache offset)
+    r.getSection   = ResolveGetSection();
+    r.getAppInfo   = ResolveGetAppInfo(r.getSection);
+    r.globalEngine = ResolveGlobalEngine(steamClientBase, r.getAppInfo, r.engineOffAppInfoCache);
 
     // Phase 3: Protobuf helpers (signature-based)
     r.serializeToArray = ResolveSerializeToArray();
@@ -684,9 +888,8 @@ ResolvedAddrs Resolve(uintptr_t steamClientBase) {
     r.kvSetString  = ResolveKvSetString();
 
     // Phase 9: AppInfo functions (signature-based, ReadConfigU64 anchored to GetAppInfo)
-    r.getAppInfo     = ResolveGetAppInfo();
-    r.getSection     = ResolveGetSection();
-    r.readConfigU64  = ResolveReadConfigU64(r.getAppInfo);
+    // getSection/getAppInfo were resolved in phase 2 (global engine derivation depends on them).
+    r.readConfigU64  = ResolveReadConfigU64(r.getAppInfo, r.getSection);
 
     // Phase 10: BAsyncSend (string xref — unique "CProtoBufMsg::BAsyncSend")
     r.bAsyncSend = ResolveFuncByStringXref(
@@ -810,8 +1013,8 @@ ResolvedAddrs Resolve(uintptr_t steamClientBase) {
         if (strAddr) {
             const auto* text = reinterpret_cast<const uint8_t*>(SigScanner::GetTextBase());
             size_t textSize = SigScanner::GetTextSize();
-            // Check bytes: 48 83 79 30 00 = cmp qword ptr [rcx+30h], 0
-            static const uint8_t cmpPat[] = { 0x48, 0x83, 0x79, 0x30, 0x00 };
+            // Guard: 48 83 79 XX 00 = cmp qword ptr [rcx+XX], 0 where XX is the
+            // m_pProtoBufBody offset (0x30 on older builds, 0x38 in 1794536281).
 
             __try {
                 for (size_t i = 0; i + 7 <= textSize; ++i) {
@@ -830,13 +1033,19 @@ ResolvedAddrs Resolve(uintptr_t steamClientBase) {
 
                             // Verify: cmp [rcx+30h], 0 within first 13 bytes (prologue + guard)
                             const uint8_t* fn = reinterpret_cast<const uint8_t*>(candidate);
-                            bool hasCmp = false;
+                            uint32_t bodyOff = 0;
                             for (int off = 0; off <= 8; off++) {
-                                if (memcmp(fn + off, cmpPat, 5) == 0) { hasCmp = true; break; }
+                                if (fn[off] == 0x48 && fn[off+1] == 0x83 && fn[off+2] == 0x79 &&
+                                    fn[off+4] == 0x00 && fn[off+3] >= 0x20 && fn[off+3] <= 0x78 &&
+                                    (fn[off+3] & 7) == 0) {
+                                    bodyOff = fn[off+3];
+                                    break;
+                                }
                             }
-                            if (!hasCmp) break; // wrong function, try next xref
+                            if (!bodyOff) break; // wrong function, try next xref
 
                             r.pbMsgFinalize = candidate;
+                            r.pbMsgOffBody = bodyOff;
                             break;
                         }
                         if (r.pbMsgFinalize) break;
@@ -846,10 +1055,18 @@ ResolvedAddrs Resolve(uintptr_t steamClientBase) {
         }
 
         if (r.pbMsgFinalize)
-            LOG("[Resolver] PbMsgFinalize @ %p (RVA 0x%llX) via string xref + cmp guard",
-                (void*)r.pbMsgFinalize, (uint64_t)(r.pbMsgFinalize - steamClientBase));
+            LOG("[Resolver] PbMsgFinalize @ %p (RVA 0x%llX) via string xref + cmp guard (body at +0x%X)",
+                (void*)r.pbMsgFinalize, (uint64_t)(r.pbMsgFinalize - steamClientBase), r.pbMsgOffBody);
         else
             LOG("[Resolver] PbMsgFinalize: not resolved");
+    }
+
+    // Phase 14b: PbMsgCtor / PbMsgCleanup for builds where the old prologue
+    // signatures no longer match (1794536281 shifted every field by 8 and the
+    // dtor gained an ownership check). Classify the functions that store the
+    // CProtoBufMsgBase vtable; each role must match exactly one function.
+    if ((!r.pbMsgCtor || !r.pbMsgCleanup) && r.pbMsgOffBody) {
+        ResolveProtoBufMsgBaseFallback(r, steamClientBase);
     }
 
     // Phase 15: YieldIfTimeSlice — prologue + cmp rcx, [rip+g_pJobCur]
@@ -1013,7 +1230,7 @@ ResolvedAddrs Resolve(uintptr_t steamClientBase) {
     r.engineOffUserMap      = 0;
     r.ccmOffConnContext     = 0;
     r.userOffCcmInterface   = 0;
-    r.engineOffAppInfoCache = 0xE68;
+    // engineOffAppInfoCache is derived in phase 2; 0 means unresolved (no hardcoded fallback).
 
     LOG("[Resolver] === Auto-resolution complete ===");
     return r;

@@ -158,12 +158,21 @@ std::string CmdAuthStatus(const std::string& provider) {
     }
     
     bool authenticated = prov->IsAuthenticated();
+    std::string scopeKey = prov->StorageScopeKey();
     prov->Shutdown();
     
-    return JsonObject({
+    std::vector<std::pair<std::string, std::string>> fields = {
         {"authenticated", JsonBool(authenticated)},
         {"token_path", JsonString(tokenPath)}
-    });
+    };
+    if (provider == "gdrive") {
+        bool isCustom = (scopeKey.rfind("gdrive:custom:", 0) == 0);
+        fields.push_back({"oauth_mode", JsonString(isCustom ? "custom" : "default")});
+        if (isCustom) {
+            fields.push_back({"oauth_client_hash", JsonString(scopeKey.substr(14))});
+        }
+    }
+    return JsonObject(fields);
 }
 
 std::string CmdListRemoteApps(const std::string& provider, const std::string& accountId) {

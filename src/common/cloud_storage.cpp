@@ -969,8 +969,28 @@ void Init(const std::string& localRoot, std::unique_ptr<ICloudProvider> provider
     TokenStore_Init(g_localRoot, g_provider.get());
     AppState_Init(g_provider.get());
 
-    LOG("[CloudStorage] Initialized. localRoot=%s provider=%s",
-        g_localRoot.c_str(), g_provider ? g_provider->Name() : "none (local-only)");
+    LOG("[CloudStorage] Initialized. localRoot=%s provider=%s scope=%s",
+        g_localRoot.c_str(),
+        g_provider ? g_provider->Name() : "none (local-only)",
+        g_provider ? g_provider->StorageScopeKey().c_str() : "local");
+
+    if (g_provider && !g_localRoot.empty()) {
+        std::string newScope = g_provider->StorageScopeKey();
+        auto scopePath = FileUtil::Utf8ToPath(g_localRoot) / "storage" / ".last_cloud_scope";
+        std::string prevScope;
+        {
+            std::ifstream sf(scopePath);
+            if (sf.good()) std::getline(sf, prevScope);
+        }
+        if (!prevScope.empty() && prevScope != newScope) {
+            LOG("[CloudStorage] Active cloud scope changed (%s -> %s); isolating caches and markers",
+                prevScope.c_str(), newScope.c_str());
+        }
+        std::error_code ec;
+        std::filesystem::create_directories(scopePath.parent_path(), ec);
+        std::ofstream out(scopePath, std::ios::trunc);
+        if (out.good()) out << newScope;
+    }
 
     // Prune stale conflict copies once per process launch (best-effort).
     PruneStaleConflictCopies(g_localRoot);
@@ -3256,6 +3276,33 @@ std::unique_ptr<ICloudProvider> CreateCloudProvider(const std::string& name) {
 std::string ResolveProviderTokenPath(const std::string& configDir,
                                      const std::string& configJson,
                                      const std::string& provider) {
+    if (provider == "gdrive" && !configJson.empty()) {
+        Json::Value root = Json::Parse(configJson);
+        if (root.type == Json::Type::Object &&
+            root.has("gdrive_oauth_mode") &&
+            root["gdrive_oauth_mode"].type == Json::Type::String &&
+            root["gdrive_oauth_mode"].str() == "custom") {
+            auto ts = CreateTokenStore();
+            GoogleDriveProvider::OAuthClientConfig cfg;
+            std::string err;
+            if (!GoogleDriveProvider::LoadActiveOAuthConfig(
+                    configDir, configJson, ts.get(), cfg, &err) || !cfg.isCustom) {
+                LOG("[CloudStorage] Custom Google Drive OAuth mode active but credentials invalid (%s); "
+                    "refusing to fall back to default token", err.c_str());
+                return "";
+            }
+            std::string dir = configDir;
+            if (!dir.empty() && dir.back() != '/' && dir.back() != '\\') {
+#ifdef _WIN32
+                dir += '\\';
+#else
+                dir += '/';
+#endif
+            }
+            return dir + GoogleDriveProvider::CustomTokenFilename(cfg.clientId);
+        }
+    }
+
     if (!configJson.empty()) {
         Json::Value root = Json::Parse(configJson);
         if (root.type == Json::Type::Object) {

@@ -14,6 +14,36 @@
 class GoogleDriveProvider : public CloudProviderBase {
 public:
     const char* Name() const override { return "Google Drive"; }
+    void Shutdown() override;
+    std::string StorageScopeKey() const override;
+
+    struct OAuthClientConfig {
+        bool isCustom = false;
+        std::string clientId;
+        std::string clientSecret;
+        std::string clientHash; // 16 lowercase hex chars of SHA-1(clientId)
+    };
+
+    static const char* DefaultClientId();
+    static bool ValidateCustomClientId(const std::string& clientId);
+    static std::string ComputeOAuthClientHash(const std::string& clientId);
+    static std::string MaskClientIdForLog(const std::string& clientId);
+    static bool ParseGoogleOAuthJson(const std::string& rawJson,
+                                     std::string& outClientId,
+                                     std::string& outClientSecret);
+    static std::string CustomTokenFilename(const std::string& clientId);
+    static bool LoadActiveOAuthConfig(const std::string& configDir,
+                                      const std::string& configJson,
+                                      ITokenStore* tokenStore,
+                                      OAuthClientConfig& outCfg,
+                                      std::string* outError = nullptr);
+
+    // Test hook: configure an explicit OAuth client before InitForTesting().
+    void SetOAuthClientForTesting(bool isCustom,
+                                  const std::string& clientId,
+                                  const std::string& clientSecret);
+    bool IsUsingCustomOAuth() const { return m_isCustomOAuth; }
+    std::string ActiveOAuthClientHash() const { return m_oauthClientHash; }
 
     bool Upload(const std::string& path, const uint8_t* data, size_t len) override;
     bool UploadBatch(const std::vector<UploadItem>& items) override;
@@ -54,12 +84,22 @@ protected:
     const char* TokenEndpointPath() const override { return "/token"; }
     const char* AuthFailureName() const override { return "Google Drive"; }
     int MinApiSpacingMs() const override { return 100; }
+    bool PrepareOAuthClient() override;
+    bool ValidateTokenMetadata(const Json::Value& tokenObj) const override;
+    void WriteExtraTokenMetadata(Json::Value& tokenObj) const override;
     std::string BuildRefreshBody(const std::string& refreshToken) const override;
     bool IsRateLimited(int status, const std::string& body) const override;
     bool IsTransientError(int status, const std::string& body) const override;
     std::string DescribeError(int status, const std::string& body) const override;
 
 private:
+    // Active OAuth client configuration (default built-in or user-provided custom Desktop client)
+    bool m_isCustomOAuth = false;
+    bool m_oauthOverrideForTesting = false;
+    std::string m_oauthClientId;
+    std::string m_oauthClientSecret;
+    std::string m_oauthClientHash;
+
     // Google Drive folder/file ID cache
     std::unordered_map<std::string, std::string> m_folders;
     std::unordered_map<std::string, std::chrono::steady_clock::time_point> m_missingFolders; // negative cache with TTL

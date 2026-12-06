@@ -162,6 +162,10 @@ bool CloudProviderBase::LoadTokens() {
         return false;
     }
     auto j = Json::Parse(content);
+    if (!ValidateTokenMetadata(j)) {
+        m_tok = {};
+        return false;
+    }
     m_tok.access = j["access_token"].str();
     m_tok.refresh = j["refresh_token"].str();
     m_tok.expiresAt = j["expires_at"].integer();
@@ -178,6 +182,7 @@ bool CloudProviderBase::SaveTokens() {
     obj.objVal["access_token"] = Json::String(m_tok.access);
     obj.objVal["refresh_token"] = Json::String(m_tok.refresh);
     obj.objVal["expires_at"] = Json::Number((double)m_tok.expiresAt);
+    WriteExtraTokenMetadata(obj);
 
     std::string json = Json::Stringify(obj);
     if (!m_tokenStore->Write(m_tokenPath, json)) {
@@ -393,6 +398,7 @@ bool CloudProviderBase::InitForTesting(std::unique_ptr<IHttpTransport> transport
     m_transport = std::move(transport);
     m_tokenStore = std::move(tokenStore);
     if (!m_transport || !m_transport->Init()) return false;
+    if (!PrepareOAuthClient()) return false;
     LoadTokens();
     m_initialized = true;
     return true;
@@ -415,6 +421,11 @@ bool CloudProviderBase::InitSession(const std::string& tokenPath) {
 
     if (!m_transport->Init()) {
         LOG("%s Transport init failed", LogTag());
+        return false;
+    }
+
+    if (!PrepareOAuthClient()) {
+        LOG("%s OAuth client configuration invalid; refusing to start provider", LogTag());
         return false;
     }
 

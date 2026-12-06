@@ -380,6 +380,7 @@ static void EnsureInitialized() {
             LOG("[Linux] No config.json at %s -- local-only mode", configPath.c_str());
         }
 
+        std::string cloudScopeId = provider ? provider->StorageScopeKey() : std::string();
         CloudStorage::Init(cloudRedirectRoot, std::move(provider));
     
         LocalStorage::Init(storageRoot);
@@ -562,6 +563,7 @@ static void EnsureInitialized() {
             [](uint32_t appId) { return CloudIntercept::IsNamespaceApp(appId); });
         StatsStore::SetAccountIdProvider(
             []() -> uint32_t { return CloudIntercept::GetAccountId(); });
+        StatsStore::SetCloudScopeId(cloudScopeId);
         StatsStore::Init(cloudRedirectRoot, CloudIntercept::GetSteamPath());
         StatsHandlers::Init();
         // Seed managed apps on a background thread: SeedApps does a cloud read per

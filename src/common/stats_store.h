@@ -35,6 +35,8 @@ void SetCloudLegacyCheckedPull(CloudPullLegacyCheckedFn pullLegacyChecked);
 void SetCloudLegacyPlaytimeCheckedPull(CloudPullLegacyCheckedFn pullLegacyPlaytimeChecked);
 // Optional conditional pull: avoids downloading/re-parsing unchanged stats.json.
 void SetCloudConditionalPull(CloudPullIfModifiedFn pullIfModified);
+// Isolate legacy migration markers per cloud storage scope (e.g. default vs custom OAuth).
+void SetCloudScopeId(const std::string& scopeId);
 
 // Merge strategies for stat values (mirrors Steam's resolution_method + type_int).
 enum class StatMerge : uint8_t {

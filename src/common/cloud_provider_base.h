@@ -14,6 +14,8 @@
 #include <vector>
 #include <cstdint>
 
+namespace Json { struct Value; }
+
 // Global counter of HTTP 429/403 rate-limit hits, incremented in ApiRequest.
 // Read/reset per batch in UploadBatch for throughput telemetry.
 extern std::atomic<uint64_t> g_rateLimitHits;
@@ -134,6 +136,10 @@ protected:
     virtual bool IsTransientError(int status, const std::string& body) const;
     virtual std::string DescribeError(int status, const std::string& body) const;
     virtual int MinApiSpacingMs() const { return 60; }
+    // Optional provider hooks for OAuth client selection and token/client binding.
+    virtual bool PrepareOAuthClient() { return true; }
+    virtual bool ValidateTokenMetadata(const Json::Value& /*tokenObj*/) const { return true; }
+    virtual void WriteExtraTokenMetadata(Json::Value& /*tokenObj*/) const {}
 
     // Shared state
 

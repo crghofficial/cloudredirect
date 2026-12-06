@@ -157,6 +157,10 @@ public:
                                const std::string& /*versionId*/) {
         return false;
     }
+
+    // Stable storage scope identifier for cache/marker/pending-op isolation
+    // (e.g., "gdrive:default" vs "gdrive:custom:<hash8>"). Must never contain secrets.
+    virtual std::string StorageScopeKey() const { return Name(); }
 };
 
 std::unique_ptr<ICloudProvider> CreateCloudProvider(const std::string& name);

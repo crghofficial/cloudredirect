@@ -4578,6 +4578,9 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
                 std::string syncPath = cfg["sync_path"].str();
                 if (providerName == "folder" && !syncPath.empty()) {
                     initPath = syncPath;
+                } else if (providerName == "gdrive") {
+                    std::string cfgDir = configPath.substr(0, configPath.rfind('\\') + 1);
+                    initPath = ResolveProviderTokenPath(cfgDir, configStr, providerName);
                 }
 
                 if (!initPath.empty() && provider->Init(initPath)) {
@@ -4674,6 +4677,7 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
         LOG("[NS] No config.json at %s -- local-only mode", configPath.c_str());
     }
 
+    std::string cloudScopeId = provider ? provider->StorageScopeKey() : std::string();
     CloudStorage::Init(cloudRoot, std::move(provider));
     g_startupMetadataScheduled.store(false);
 
@@ -4853,6 +4857,7 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
     // Resolve current accountId lazily so the store can import Steam's native
     // UserGameStats blobs (appcache\stats\UserGameStats_<accountId>_<appId>.bin).
     StatsStore::SetAccountIdProvider([]() -> uint32_t { return GetAccountId(); });
+    StatsStore::SetCloudScopeId(cloudScopeId);
     StatsStore::SetNamespacePredicate([](uint32_t appId) { return IsNamespaceApp(appId); });
     // On import, refresh schema from Steam (forceRefresh detects new achievements;
     // deduped per app per session by g_schemaFetchAttempted).

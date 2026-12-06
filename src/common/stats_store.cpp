@@ -51,6 +51,10 @@ static CloudPullLegacyCheckedFn g_cloudPullLegacyChecked;
 static CloudPullLegacyPlaytimeFn g_cloudPullLegacyPlaytime;
 static CloudPullLegacyCheckedFn g_cloudPullLegacyPlaytimeChecked;
 
+// Active cloud scope key used to isolate legacy migration markers across
+// distinct cloud spaces (e.g. default vs custom Google OAuth client). Guarded by g_mutex.
+static std::string g_cloudScopeId;
+
 // Cached account blob (appId -> stats JSON). Guarded by g_mutex.
 static std::unordered_map<uint32_t, std::string> g_cloudBlobByApp;
 // Last observed provider revision token for stats.json. Guarded by g_mutex.
@@ -131,6 +135,27 @@ void SetCloudConditionalPull(CloudPullIfModifiedFn pullIfModified) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_cloudPullIfModified = std::move(pullIfModified);
     g_cloudBlobVersion.clear();
+}
+
+static std::string SanitizeScopeDirName(const std::string& scopeId) {
+    if (scopeId.empty() || scopeId == "gdrive:default" || scopeId == "Google Drive")
+        return {};
+    std::string out;
+    out.reserve(scopeId.size());
+    for (unsigned char c : scopeId) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_') {
+            out.push_back((char)c);
+        } else {
+            out.push_back('_');
+        }
+    }
+    return out;
+}
+
+void SetCloudScopeId(const std::string& scopeId) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_cloudScopeId = SanitizeScopeDirName(scopeId);
 }
 
 // Pull account blob into g_cloudBlobByApp. Caller must NOT hold g_mutex.
@@ -762,6 +787,7 @@ void ResetForTesting() {
     g_cloudPullLegacyChecked = nullptr;
     g_cloudPullLegacyPlaytimeChecked = nullptr;
     g_cloudPullIfModified = nullptr;
+    g_cloudScopeId.clear();
     g_seedDone.store(false, std::memory_order_release);
 }
 
@@ -1861,6 +1887,7 @@ static void MigrateLegacyBlobs(const std::vector<uint32_t>& appIds) {
     std::vector<uint32_t> missing;
     uint32_t accountId = 0;
     std::string storageRoot;
+    std::string scopeDir;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         if (!g_cloudPullLegacy && !g_cloudPullLegacyChecked) return;
@@ -1868,6 +1895,7 @@ static void MigrateLegacyBlobs(const std::vector<uint32_t>& appIds) {
         pullLegacyChecked = g_cloudPullLegacyChecked;
         accountId = g_diskAccountId;
         storageRoot = g_storageRoot;
+        scopeDir = g_cloudScopeId;
         for (uint32_t appId : appIds) {
             if (appId == 0) continue;
             if (g_cloudBlobByApp.find(appId) == g_cloudBlobByApp.end())
@@ -1880,6 +1908,7 @@ static void MigrateLegacyBlobs(const std::vector<uint32_t>& appIds) {
     fs::path markerDir;
     if (useMarkers) {
         markerDir = FileUtil::Utf8ToPath(storageRoot) / ".legacy_blob_migrated_v1";
+        if (!scopeDir.empty()) markerDir /= scopeDir;
         std::error_code ec;
         fs::create_directories(markerDir, ec);
         if (ec) {
@@ -2036,6 +2065,10 @@ static void MigrateLegacyPlaytimeBins(const std::vector<uint32_t>& appIds) {
     // Pass 1: global marker for local scan. Pass 2: per-app markers for cloud.
     fs::path donePath = FileUtil::Utf8ToPath(g_storageRoot) / ".legacy_playtime_migrated_v2";
     fs::path cloudMarkerDir = FileUtil::Utf8ToPath(g_storageRoot) / ".legacy_pt_cloud_v2";
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (!g_cloudScopeId.empty()) cloudMarkerDir /= g_cloudScopeId;
+    }
     bool pass1Done = fs::exists(donePath, ec);
 
     // Pass 1: local .bin files (fast, no network). Only process the CURRENT

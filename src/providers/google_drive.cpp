@@ -25,16 +25,273 @@ using HttpUtil::Iso8601ToUnix;
 using HttpUtil::UnixToIso8601;
 using HttpUtil::HttpResp;
 
-// clasp (Google's Apps Script CLI) OAuth credentials
-static constexpr const char* CLIENT_ID =
+// clasp (Google's Apps Script CLI) default built-in OAuth credentials
+static constexpr const char* DEFAULT_CLIENT_ID =
     "1072944905499-vm2v2i5dvn0a0d2o4ca36i1vge8cvbn0.apps.googleusercontent.com";
-static constexpr const char* CLIENT_SECRET = "v6V3fKV_zWU7iw1DrpO1rknX";
+static constexpr const char* DEFAULT_CLIENT_SECRET = "v6V3fKV_zWU7iw1DrpO1rknX";
+
+static std::string TrimAscii(const std::string& s) {
+    size_t b = 0;
+    while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+    size_t e = s.size();
+    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+    return s.substr(b, e - b);
+}
+
+static bool HasControlOrSpace(const std::string& s) {
+    for (unsigned char c : s) {
+        if (c <= 0x20 || c >= 0x7f) return true;
+    }
+    return false;
+}
+
+const char* GoogleDriveProvider::DefaultClientId() {
+    return DEFAULT_CLIENT_ID;
+}
+
+bool GoogleDriveProvider::ValidateCustomClientId(const std::string& clientId) {
+    static constexpr const char* kSuffix = ".apps.googleusercontent.com";
+    static constexpr size_t kSuffixLen = 27;
+    if (clientId.size() <= kSuffixLen || clientId.size() > 256) return false;
+    if (HasControlOrSpace(clientId)) return false;
+    return clientId.compare(clientId.size() - kSuffixLen, kSuffixLen, kSuffix) == 0;
+}
+
+std::string GoogleDriveProvider::ComputeOAuthClientHash(const std::string& clientId) {
+    auto digest = FileUtil::SHA1(clientId.data(), clientId.size());
+    std::string hex;
+    hex.reserve(16);
+    for (size_t i = 0; i < digest.size() && i < 8; ++i) {
+        char buf[3];
+        snprintf(buf, sizeof(buf), "%02x", digest[i]);
+        hex += buf;
+    }
+    return hex;
+}
+
+std::string GoogleDriveProvider::MaskClientIdForLog(const std::string& clientId) {
+    if (clientId.size() <= 16) return "<redacted>";
+    return clientId.substr(0, 8) + "..." + clientId.substr(clientId.size() - 6);
+}
+
+bool GoogleDriveProvider::ParseGoogleOAuthJson(const std::string& rawJson,
+                                               std::string& outClientId,
+                                               std::string& outClientSecret) {
+    outClientId.clear();
+    outClientSecret.clear();
+    if (rawJson.empty()) return false;
+    auto j = Json::Parse(rawJson);
+    if (j.type != Json::Type::Object) return false;
+
+    const Json::Value* src = &j;
+    if (j.has("installed") && j["installed"].type == Json::Type::Object) {
+        src = &j["installed"];
+    } else if (j.has("web") && j["web"].type == Json::Type::Object) {
+        src = &j["web"];
+    }
+
+    if (!src->has("client_id") || (*src)["client_id"].type != Json::Type::String)
+        return false;
+    std::string cid = TrimAscii((*src)["client_id"].str());
+    if (!ValidateCustomClientId(cid)) return false;
+
+    std::string csec;
+    if (src->has("client_secret") && (*src)["client_secret"].type == Json::Type::String) {
+        csec = TrimAscii((*src)["client_secret"].str());
+        if (!csec.empty() && (HasControlOrSpace(csec) || csec.size() > 512))
+            return false;
+    }
+
+    outClientId = std::move(cid);
+    outClientSecret = std::move(csec);
+    return true;
+}
+
+std::string GoogleDriveProvider::CustomTokenFilename(const std::string& clientId) {
+    std::string hash8 = ComputeOAuthClientHash(clientId).substr(0, 8);
+#ifdef _WIN32
+    return "google_tokens_custom_" + hash8 + ".json";
+#else
+    return "tokens_gdrive_custom_" + hash8 + ".json";
+#endif
+}
+
+bool GoogleDriveProvider::LoadActiveOAuthConfig(const std::string& configDir,
+                                                const std::string& configJson,
+                                                ITokenStore* tokenStore,
+                                                OAuthClientConfig& outCfg,
+                                                std::string* outError) {
+    outCfg = {};
+    if (outError) outError->clear();
+
+    std::string cfgText = configJson;
+    if (cfgText.empty() && !configDir.empty()) {
+        auto cfgPath = FileUtil::Utf8ToPath(configDir) / "config.json";
+        std::ifstream f(cfgPath, std::ios::binary);
+        if (f.good()) {
+            cfgText.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        }
+    }
+
+    std::string mode = "default";
+    if (!cfgText.empty()) {
+        auto j = Json::Parse(cfgText);
+        if (j.type == Json::Type::Object && j.has("gdrive_oauth_mode") &&
+            j["gdrive_oauth_mode"].type == Json::Type::String &&
+            !j["gdrive_oauth_mode"].str().empty()) {
+            mode = j["gdrive_oauth_mode"].str();
+        }
+    }
+
+    if (mode == "default") {
+        outCfg.isCustom = false;
+        outCfg.clientId = DEFAULT_CLIENT_ID;
+        outCfg.clientSecret = DEFAULT_CLIENT_SECRET;
+        outCfg.clientHash = ComputeOAuthClientHash(outCfg.clientId);
+        return true;
+    }
+
+    if (mode != "custom") {
+        if (outError) *outError = "unknown gdrive_oauth_mode";
+        return false;
+    }
+
+    if (configDir.empty()) {
+        if (outError) *outError = "missing config directory for custom OAuth credentials";
+        return false;
+    }
+
+    std::string credPath = (FileUtil::Utf8ToPath(configDir) / "gdrive_oauth_client.json").string();
+    std::string credJson;
+    if (tokenStore) {
+        credJson = tokenStore->Read(credPath);
+    } else {
+        std::ifstream cf(FileUtil::Utf8ToPath(credPath), std::ios::binary);
+        if (cf.good()) {
+            credJson.assign((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+        }
+    }
+    if (credJson.empty()) {
+        if (outError) *outError = "custom OAuth credentials file missing or unreadable";
+        return false;
+    }
+
+    std::string cid, csec;
+    if (!ParseGoogleOAuthJson(credJson, cid, csec)) {
+        if (outError) *outError = "custom OAuth credentials file is invalid";
+        return false;
+    }
+
+    outCfg.isCustom = true;
+    outCfg.clientId = std::move(cid);
+    outCfg.clientSecret = std::move(csec);
+    outCfg.clientHash = ComputeOAuthClientHash(outCfg.clientId);
+    return true;
+}
+
+void GoogleDriveProvider::SetOAuthClientForTesting(bool isCustom,
+                                                   const std::string& clientId,
+                                                   const std::string& clientSecret) {
+    m_oauthOverrideForTesting = true;
+    m_isCustomOAuth = isCustom;
+    m_oauthClientId = clientId.empty() ? std::string(DEFAULT_CLIENT_ID) : clientId;
+    m_oauthClientSecret = clientId.empty() ? std::string(DEFAULT_CLIENT_SECRET) : clientSecret;
+    m_oauthClientHash = ComputeOAuthClientHash(m_oauthClientId);
+}
+
+bool GoogleDriveProvider::PrepareOAuthClient() {
+    if (m_oauthOverrideForTesting) {
+        if (m_oauthClientId.empty()) {
+            m_oauthClientId = DEFAULT_CLIENT_ID;
+            m_oauthClientSecret = DEFAULT_CLIENT_SECRET;
+            m_isCustomOAuth = false;
+        }
+        if (m_oauthClientHash.empty())
+            m_oauthClientHash = ComputeOAuthClientHash(m_oauthClientId);
+        return true;
+    }
+
+    std::string dir;
+    if (!m_tokenPath.empty()) {
+        dir = FileUtil::Utf8ToPath(m_tokenPath).parent_path().string();
+    }
+
+    OAuthClientConfig cfg;
+    std::string err;
+    if (!LoadActiveOAuthConfig(dir, "", m_tokenStore.get(), cfg, &err)) {
+        LOG("[GDrive] Failed to load active OAuth client config: %s", err.c_str());
+        return false;
+    }
+
+    m_isCustomOAuth = cfg.isCustom;
+    m_oauthClientId = std::move(cfg.clientId);
+    m_oauthClientSecret = std::move(cfg.clientSecret);
+    m_oauthClientHash = std::move(cfg.clientHash);
+
+    if (m_isCustomOAuth) {
+        LOG("[GDrive] Using custom OAuth client (id=%s, hash=%s)",
+            MaskClientIdForLog(m_oauthClientId).c_str(),
+            m_oauthClientHash.substr(0, 8).c_str());
+    }
+    return true;
+}
+
+bool GoogleDriveProvider::ValidateTokenMetadata(const Json::Value& tokenObj) const {
+    std::string tokHash = tokenObj["oauth_client_hash"].str();
+    if (m_isCustomOAuth) {
+        if (tokHash.empty() || tokHash != m_oauthClientHash) {
+            LOG("[GDrive] Refusing token whose oauth_client_hash does not match active custom OAuth client (expected=%s)",
+                m_oauthClientHash.substr(0, 8).c_str());
+            return false;
+        }
+        return true;
+    }
+    // Default OAuth mode: accept legacy tokens without oauth_client_hash,
+    // but reject tokens explicitly bound to a different custom OAuth client.
+    if (!tokHash.empty() && tokHash != m_oauthClientHash) {
+        LOG("[GDrive] Refusing token bound to a custom OAuth client while in default OAuth mode");
+        return false;
+    }
+    return true;
+}
+
+void GoogleDriveProvider::WriteExtraTokenMetadata(Json::Value& tokenObj) const {
+    if (m_isCustomOAuth && !m_oauthClientHash.empty()) {
+        tokenObj.objVal["oauth_client_hash"] = Json::String(m_oauthClientHash);
+    }
+}
+
+void GoogleDriveProvider::Shutdown() {
+    CloudProviderBase::Shutdown();
+    std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+    m_folders.clear();
+    m_missingFolders.clear();
+    m_accountPrefetchedAt.clear();
+    m_ambiguousAppFolders.clear();
+    m_coreMetaPrefetched = false;
+    m_ambiguousMetaFiles.clear();
+    m_files.clear();
+    m_diskCachedFolderIds.clear();
+    m_diskCacheLoaded = false;
+}
+
+std::string GoogleDriveProvider::StorageScopeKey() const {
+    if (m_isCustomOAuth && m_oauthClientHash.size() >= 8) {
+        return "gdrive:custom:" + m_oauthClientHash.substr(0, 8);
+    }
+    return "gdrive:default";
+}
 
 std::string GoogleDriveProvider::BuildRefreshBody(const std::string& refreshToken) const {
-    return "client_id=" + UrlEncode(CLIENT_ID) +
-        "&client_secret=" + UrlEncode(CLIENT_SECRET) +
-        "&refresh_token=" + UrlEncode(refreshToken) +
-        "&grant_type=refresh_token";
+    const std::string& cid = m_oauthClientId.empty() ? std::string(DEFAULT_CLIENT_ID) : m_oauthClientId;
+    const std::string& csec = m_oauthClientId.empty() ? std::string(DEFAULT_CLIENT_SECRET) : m_oauthClientSecret;
+    std::string body = "client_id=" + UrlEncode(cid);
+    if (!csec.empty()) {
+        body += "&client_secret=" + UrlEncode(csec);
+    }
+    body += "&refresh_token=" + UrlEncode(refreshToken) +
+            "&grant_type=refresh_token";
+    return body;
 }
 
 static bool ContainsIgnoreCase(const std::string& haystack, const char* needle) {
@@ -331,6 +588,9 @@ std::string GoogleDriveProvider::PersistentFolderCachePath() const {
     auto p = FileUtil::Utf8ToPath(m_tokenPath);
     auto dir = p.parent_path();
     if (dir.empty()) return {};
+    if (m_isCustomOAuth && m_oauthClientHash.size() >= 8) {
+        return (dir / ("gdrive_folder_cache_custom_" + m_oauthClientHash.substr(0, 8) + ".json")).string();
+    }
     return (dir / "gdrive_folder_cache.json").string();
 }
 
@@ -341,7 +601,11 @@ std::string GoogleDriveProvider::CurrentAccountSignature() const {
         refreshTok = m_tok.refresh;
     }
     if (refreshTok.empty()) return {};
-    auto digest = FileUtil::SHA1(refreshTok.data(), refreshTok.size());
+    // Bind folder cache signature to BOTH the active OAuth client ID and the user's
+    // refresh token so switching OAuth apps on the same Google account can never reuse
+    // folder IDs belonging to a different drive.file app scope.
+    std::string combined = m_oauthClientId + "\n" + refreshTok;
+    auto digest = FileUtil::SHA1(combined.data(), combined.size());
     std::string hex;
     hex.reserve(16);
     for (size_t i = 0; i < digest.size() && i < 8; ++i) {

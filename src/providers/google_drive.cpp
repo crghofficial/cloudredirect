@@ -498,6 +498,79 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::PrefetchAccountAppFolders
     return LookupStatus::Exists;
 }
 
+bool GoogleDriveProvider::IsCoreMetadataFile(const std::string& name) const {
+    return name == "state.cloudredirect" || name == "stats.json";
+}
+
+GoogleDriveProvider::LookupStatus GoogleDriveProvider::EnsureCoreMetadataPrefetched() {
+    static constexpr auto kCoreMetaPrefetchTTL = std::chrono::seconds(60);
+    std::lock_guard<std::mutex> prefetchLock(m_metaPrefetchMtx);
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+        if (m_coreMetaPrefetched &&
+            std::chrono::steady_clock::now() - m_coreMetaPrefetchedAt < kCoreMetaPrefetchTTL) {
+            return LookupStatus::Exists;
+        }
+    }
+
+    // One files.list across app-created files (drive.file scope) populates all
+    // state.cloudredirect and stats.json IDs at once instead of 100-unit per-app searches.
+    const std::string q =
+        "(name='state.cloudredirect' or name='stats.json')"
+        " and mimeType!='application/vnd.google-apps.folder'"
+        " and trashed=false";
+    std::string pageToken;
+    std::unordered_map<std::string, std::string> uniqueIds;
+    std::unordered_set<std::string> duplicateKeys;
+
+    do {
+        std::string url = "/drive/v3/files?q=" + UrlEncode(q) +
+                          "&fields=nextPageToken,files(id,name,parents)&pageSize=1000";
+        if (!pageToken.empty()) url += "&pageToken=" + UrlEncode(pageToken);
+        auto r = ApiGet(url);
+        if (r.status != 200) return LookupStatus::Error;
+        auto j = Json::Parse(r.body);
+        auto& files = j["files"];
+        for (size_t i = 0; i < files.size(); ++i) {
+            std::string id = files[i]["id"].str();
+            std::string name = files[i]["name"].str();
+            auto& parents = files[i]["parents"];
+            if (id.empty() || name.empty() || parents.type != Json::Type::Array) continue;
+            for (size_t p = 0; p < parents.size(); ++p) {
+                std::string parentId = parents[p].str();
+                std::string key = BuildChildCacheKey(parentId, name);
+                if (key.empty() || duplicateKeys.count(key)) continue;
+                auto it = uniqueIds.find(key);
+                if (it == uniqueIds.end()) {
+                    uniqueIds.emplace(std::move(key), id);
+                } else {
+                    duplicateKeys.insert(key);
+                    uniqueIds.erase(it);
+                }
+            }
+        }
+        pageToken = j["nextPageToken"].str();
+    } while (!pageToken.empty());
+
+    size_t cachedCount = uniqueIds.size();
+    size_t dupCount = duplicateKeys.size();
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+        m_ambiguousMetaFiles = std::move(duplicateKeys);
+        for (const auto& [key, id] : uniqueIds) {
+            m_files[key] = id;
+        }
+        for (const auto& key : m_ambiguousMetaFiles) {
+            m_files.erase(key);
+        }
+        m_coreMetaPrefetched = true;
+        m_coreMetaPrefetchedAt = std::chrono::steady_clock::now();
+    }
+    LOG("[GDrive] Prefetched %zu core metadata file ID(s) (%zu duplicate(s))",
+        cachedCount, dupCount);
+    return LookupStatus::Exists;
+}
+
 GoogleDriveProvider::LookupStatus GoogleDriveProvider::LookupAppFolder(uint32_t accountId,
                                                                         uint32_t appId,
                                                                         std::string* outId) {
@@ -1705,6 +1778,24 @@ ICloudProvider::DownloadStatus GoogleDriveProvider::DownloadWithStatus(
     // Fast path: reuse cached file ID to skip a 100-unit files.list search.
     // On 404 (e.g., deleted/recreated by another device), invalidate and re-lookup.
     std::string cachedId = GetCachedFileId(leafName, parentId);
+    if (cachedId.empty() && IsCoreMetadataFile(leafName)) {
+        auto pf = EnsureCoreMetadataPrefetched();
+        if (pf != LookupStatus::Exists) {
+            LOG("[GDriveProvider] Download FAILED %s (metadata prefetch error)", path.c_str());
+            return DownloadStatus::Error;
+        }
+        cachedId = GetCachedFileId(leafName, parentId);
+        // Legacy per-app stats.json files are frozen; if absent in a fresh full metadata
+        // prefetch (and not a duplicate key), avoid a per-app 100-unit files.list probe.
+        if (cachedId.empty() && leafName == "stats.json") {
+            std::string key = BuildChildCacheKey(parentId, leafName);
+            std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+            if (!m_ambiguousMetaFiles.count(key)) {
+                LOG("[GDriveProvider] Download: '%s' not found on Drive", path.c_str());
+                return DownloadStatus::Missing;
+            }
+        }
+    }
     if (!cachedId.empty()) {
         auto dlStatus = DownloadFileByIdStatus(cachedId, outData);
         if (dlStatus == DownloadStatus::Ok) {
@@ -1771,6 +1862,13 @@ ICloudProvider::ConditionalDownloadStatus GoogleDriveProvider::DownloadIfModifie
 
     // Fast path: cached file ID -> 5-unit metadata check (version/mtime/md5/trashed).
     std::string cachedId = GetCachedFileId(leafName, parentId);
+    if (cachedId.empty() && IsCoreMetadataFile(leafName)) {
+        auto pf = EnsureCoreMetadataPrefetched();
+        if (pf != LookupStatus::Exists) {
+            return ConditionalDownloadStatus::Error;
+        }
+        cachedId = GetCachedFileId(leafName, parentId);
+    }
     if (!cachedId.empty()) {
         std::string remoteVersion;
         bool trashed = false;

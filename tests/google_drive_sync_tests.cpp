@@ -225,13 +225,15 @@ struct MockDriveServer {
             }
             std::string q = HttpUtil::UrlDecode(qEncoded);
 
-            std::string wantedName, wantedParent;
+            std::unordered_set<std::string> wantedNames;
+            std::string wantedParent;
             bool onlyFolders = (q.find("mimeType='application/vnd.google-apps.folder'") != std::string::npos);
             bool excludeFolders = (q.find("mimeType!='application/vnd.google-apps.folder'") != std::string::npos);
             {
                 std::regex nameRe("name='([^']*)'");
-                std::smatch sm;
-                if (std::regex_search(q, sm, nameRe)) wantedName = sm[1].str();
+                for (std::sregex_iterator it(q.begin(), q.end(), nameRe), end; it != end; ++it) {
+                    wantedNames.insert((*it)[1].str());
+                }
             }
             {
                 std::regex parentRe("'([^']*)' in parents");
@@ -242,7 +244,7 @@ struct MockDriveServer {
             auto arr = Json::Array();
             for (const auto& [id, e] : entries) {
                 if (e.trashed) continue;
-                if (!wantedName.empty() && e.name != wantedName) continue;
+                if (!wantedNames.empty() && !wantedNames.count(e.name)) continue;
                 if (!wantedParent.empty() && e.parentId != wantedParent) continue;
                 if (onlyFolders && !e.isFolder) continue;
                 if (excludeFolders && e.isFolder) continue;
@@ -250,6 +252,9 @@ struct MockDriveServer {
                 auto obj = Json::Object();
                 obj.objVal["id"] = Json::String(e.id);
                 obj.objVal["name"] = Json::String(e.name);
+                auto parentsArr = Json::Array();
+                parentsArr.arrVal.push_back(Json::String(e.parentId));
+                obj.objVal["parents"] = std::move(parentsArr);
                 obj.objVal["mimeType"] = Json::String(
                     e.isFolder ? "application/vnd.google-apps.folder" : "application/octet-stream");
                 obj.objVal["createdTime"] = Json::String(e.createdTime);
@@ -1280,11 +1285,24 @@ void TestAccountAppFolderPrefetchAndDuplicateSafety() {
     }
     // Expected listCalls:
     //   1 (CloudRedirect root) + 1 (account 12345) + 1 (account app-folder prefetch)
-    //   + 10 (stats.json lookup only inside the 10 existing app folders) = 13 total!
-    // Without prefetch, 50 missing/existing apps would require 50+ folder list calls alone.
-    EXPECT_TRUE(srv.metrics.listCalls <= 14,
-                "50-app probe with prefetch must stay <= 14 listCalls (got " +
+    //   + 1 (core metadata prefetch for all state.cloudredirect + stats.json) = 4 total!
+    EXPECT_TRUE(srv.metrics.listCalls <= 4,
+                "50-app probe with folder+metadata prefetch must stay <= 4 listCalls (got " +
                 std::to_string(srv.metrics.listCalls) + ")");
+
+    // Now download state.cloudredirect for all 10 existing apps: must use 0 extra listCalls!
+    int listsBeforeStates = srv.metrics.listCalls;
+    for (int i = 0; i < 10; ++i) {
+        std::vector<uint8_t> out;
+        std::string appStr = std::to_string(2000 + i);
+        auto st = prov->DownloadWithStatus("12345/" + appStr + "/state.cloudredirect", out);
+        EXPECT_TRUE(st == ICloudProvider::DownloadStatus::Ok,
+                    "prefetched state.cloudredirect must download cleanly");
+        EXPECT_EQ(std::string(out.begin(), out.end()), "state_" + appStr,
+                  "prefetched state.cloudredirect content must match");
+    }
+    EXPECT_EQ(srv.metrics.listCalls, listsBeforeStates,
+              "downloading all 10 state.cloudredirect files must use 0 extra files.list calls");
 
     // Duplicate app folder "9999" must not be negative-cached; accessing it triggers direct lookup.
     std::vector<uint8_t> dupOut;

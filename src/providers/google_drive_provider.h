@@ -65,10 +65,14 @@ private:
     std::unordered_map<std::string, std::chrono::steady_clock::time_point> m_missingFolders; // negative cache with TTL
     std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> m_accountPrefetchedAt;
     std::unordered_set<std::string> m_ambiguousAppFolders; // duplicate folder names deferred to FindDriveFolderStatus
+    std::chrono::steady_clock::time_point m_coreMetaPrefetchedAt{};
+    bool m_coreMetaPrefetched = false;
+    std::unordered_set<std::string> m_ambiguousMetaFiles;  // duplicate parent/name pairs deferred to FindFileInFolderStatus
     std::unordered_map<std::string, std::string> m_files;
     std::recursive_mutex m_folderMtx;
     std::recursive_mutex m_folderCreateMtx;  // serializes find-or-create to prevent duplicate folders
     std::mutex m_prefetchMtx;                // coalesces concurrent account folder prefetches
+    std::mutex m_metaPrefetchMtx;            // coalesces concurrent core metadata prefetches
 
     enum class LookupStatus { Missing, Exists, Error };
     enum class UploadStatus { Success, MissingTarget, Error };
@@ -90,6 +94,8 @@ private:
     LookupStatus LookupRootFolder(std::string* outId = nullptr);
     LookupStatus LookupAccountFolder(uint32_t accountId, std::string* outId = nullptr);
     LookupStatus PrefetchAccountAppFolders(uint32_t accountId, const std::string& accountFolderId);
+    LookupStatus EnsureCoreMetadataPrefetched();
+    bool IsCoreMetadataFile(const std::string& name) const;
     LookupStatus LookupAppFolder(uint32_t accountId, uint32_t appId,
                                  std::string* outId = nullptr);
     std::string FindDriveFolder(const std::string& name, const std::string& parentId);

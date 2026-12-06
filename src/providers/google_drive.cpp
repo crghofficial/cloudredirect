@@ -1,4 +1,5 @@
 #include "google_drive_provider.h"
+#include "file_util.h"
 #include "http_util.h"
 #include "json.h"
 #include "log.h"
@@ -7,6 +8,7 @@
 #include <chrono>
 #include <random>
 #include <fstream>
+#include <filesystem>
 #include <atomic>
 #include <mutex>
 #include <vector>
@@ -268,10 +270,16 @@ std::string GoogleDriveProvider::GetCachedFileId(const std::string& name,
 
 void GoogleDriveProvider::InvalidateFolderById(const std::string& folderId) {
     std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+    bool persistentChanged = false;
+    m_diskCachedFolderIds.erase(folderId);
     for (auto it = m_folders.begin(); it != m_folders.end(); ) {
         if (it->second == folderId) {
             LOG("[GDrive] Cache invalidate: %s -> %s", it->first.c_str(), it->second.c_str());
+            if (it->first == "root") {
+                persistentChanged = true;
+            }
             if (it->first.rfind("acct_", 0) == 0) {
+                persistentChanged = true;
                 try {
                     uint32_t acctId = (uint32_t)std::stoul(it->first.substr(5));
                     m_accountPrefetchedAt.erase(acctId);
@@ -312,6 +320,125 @@ void GoogleDriveProvider::InvalidateFolderById(const std::string& folderId) {
             ++it;
         }
     }
+
+    if (persistentChanged) {
+        SavePersistentFolderCacheLocked();
+    }
+}
+
+std::string GoogleDriveProvider::PersistentFolderCachePath() const {
+    if (m_tokenPath.empty()) return {};
+    auto p = FileUtil::Utf8ToPath(m_tokenPath);
+    auto dir = p.parent_path();
+    if (dir.empty()) return {};
+    return (dir / "gdrive_folder_cache.json").string();
+}
+
+std::string GoogleDriveProvider::CurrentAccountSignature() const {
+    std::string refreshTok;
+    {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        refreshTok = m_tok.refresh;
+    }
+    if (refreshTok.empty()) return {};
+    auto digest = FileUtil::SHA1(refreshTok.data(), refreshTok.size());
+    std::string hex;
+    hex.reserve(16);
+    for (size_t i = 0; i < digest.size() && i < 8; ++i) {
+        char buf[3];
+        snprintf(buf, sizeof(buf), "%02x", digest[i]);
+        hex += buf;
+    }
+    return hex;
+}
+
+void GoogleDriveProvider::LoadPersistentFolderCacheLocked() {
+    if (m_diskCacheLoaded) return;
+    m_diskCacheLoaded = true;
+
+    std::string cachePath = PersistentFolderCachePath();
+    if (cachePath.empty()) return;
+    std::string expectedSig = CurrentAccountSignature();
+    if (expectedSig.empty()) return;
+
+    std::ifstream f(FileUtil::Utf8ToPath(cachePath));
+    if (!f.good()) return;
+    std::string raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (raw.empty()) return;
+
+    auto j = Json::Parse(raw);
+    if (j.type != Json::Type::Object) return;
+    if (j["account_sig"].str() != expectedSig) {
+        LOG("[GDrive] Persistent folder cache belongs to a different account; ignoring");
+        return;
+    }
+
+    size_t loaded = 0;
+    const auto& folders = j["folders"];
+    if (folders.type == Json::Type::Object) {
+        for (const auto& [k, v] : folders.objVal) {
+            if (v.type != Json::Type::String) continue;
+            std::string id = v.str();
+            if (id.empty()) continue;
+            if (k != "root" && k.rfind("acct_", 0) != 0) continue;
+            if (m_folders.find(k) == m_folders.end()) {
+                m_folders[k] = id;
+                m_diskCachedFolderIds.insert(id);
+                ++loaded;
+            }
+        }
+    }
+    if (loaded > 0) {
+        LOG("[GDrive] Loaded %zu cached root/account folder ID(s) from disk", loaded);
+    }
+}
+
+void GoogleDriveProvider::SavePersistentFolderCacheLocked() {
+    std::string cachePath = PersistentFolderCachePath();
+    if (cachePath.empty()) return;
+    std::string sig = CurrentAccountSignature();
+    if (sig.empty()) return;
+
+    auto rootObj = Json::Object();
+    rootObj.objVal["account_sig"] = Json::String(sig);
+    auto foldersObj = Json::Object();
+    for (const auto& [k, v] : m_folders) {
+        if (v.empty()) continue;
+        if (k == "root" || k.rfind("acct_", 0) == 0) {
+            foldersObj.objVal[k] = Json::String(v);
+        }
+    }
+    rootObj.objVal["folders"] = std::move(foldersObj);
+
+    auto dest = FileUtil::Utf8ToPath(cachePath);
+    auto tmp = FileUtil::Utf8ToPath(cachePath + ".tmp");
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out.good()) return;
+    std::string serialized = Json::Stringify(rootObj);
+    out.write(serialized.data(), static_cast<std::streamsize>(serialized.size()));
+    out.close();
+    if (!out.good()) return;
+    std::error_code ec;
+    std::filesystem::rename(tmp, dest, ec);
+    if (ec) {
+        std::filesystem::remove(dest, ec);
+        ec.clear();
+        std::filesystem::rename(tmp, dest, ec);
+    }
+}
+
+GoogleDriveProvider::LookupStatus GoogleDriveProvider::VerifyFolderStillActive(
+    const std::string& folderId) {
+    if (folderId.empty()) return LookupStatus::Missing;
+    auto r = ApiGet("/drive/v3/files/" + UrlEncode(folderId) + "?fields=id,trashed");
+    if (r.status == 404) return LookupStatus::Missing;
+    if (r.status != 200) return LookupStatus::Error;
+    auto j = Json::Parse(r.body);
+    if (j.type != Json::Type::Object) return LookupStatus::Error;
+    if (j["trashed"].type == Json::Type::Bool && j["trashed"].boolVal) {
+        return LookupStatus::Missing;
+    }
+    return LookupStatus::Exists;
 }
 
 GoogleDriveProvider::LookupStatus GoogleDriveProvider::FindDriveFolderStatus(
@@ -369,6 +496,7 @@ std::string GoogleDriveProvider::FindDriveFolder(const std::string& name,
 GoogleDriveProvider::LookupStatus GoogleDriveProvider::LookupRootFolder(std::string* outId) {
     {
         std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+        LoadPersistentFolderCacheLocked();
         auto it = m_folders.find("root");
         if (it != m_folders.end()) {
             if (outId) *outId = it->second;
@@ -381,6 +509,8 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::LookupRootFolder(std::str
     if (status == LookupStatus::Exists) {
         std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
         m_folders["root"] = id;
+        m_diskCachedFolderIds.erase(id);
+        SavePersistentFolderCacheLocked();
         if (outId) *outId = id;
     }
     return status;
@@ -392,6 +522,7 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::LookupAccountFolder(uint3
     std::string key = "acct_" + std::to_string(accountId);
     {
         std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+        LoadPersistentFolderCacheLocked();
         auto it = m_folders.find(key);
         if (it != m_folders.end()) {
             if (outId) *outId = it->second;
@@ -414,6 +545,8 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::LookupAccountFolder(uint3
     if (status == LookupStatus::Exists) {
         std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
         m_folders[key] = id;
+        m_diskCachedFolderIds.erase(id);
+        SavePersistentFolderCacheLocked();
         if (outId) *outId = id;
     } else if (status == LookupStatus::Missing) {
         std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
@@ -472,6 +605,32 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::PrefetchAccountAppFolders
         pageToken = j["nextPageToken"].str();
     } while (!pageToken.empty());
 
+    // Drive files.list returns HTTP 200 with an empty array even when parentId was
+    // deleted/trashed. If accountFolderId came from disk cache and yielded 0 children,
+    // verify it with a cheap 5-unit files.get before trusting the empty result.
+    if (uniqueIds.empty() && duplicateNames.empty()) {
+        bool fromDiskCache = false;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+            fromDiskCache = (m_diskCachedFolderIds.count(accountFolderId) > 0);
+        }
+        if (fromDiskCache) {
+            auto v = VerifyFolderStillActive(accountFolderId);
+            if (v == LookupStatus::Error) return LookupStatus::Error;
+            if (v == LookupStatus::Missing) {
+                LOG("[GDrive] Cached account folder %s no longer exists on Drive; invalidating cache",
+                    accountFolderId.c_str());
+                InvalidateFolderById(accountFolderId);
+                return LookupStatus::Missing;
+            }
+            std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+            m_diskCachedFolderIds.erase(accountFolderId);
+        }
+    } else {
+        std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+        m_diskCachedFolderIds.erase(accountFolderId);
+    }
+
     std::string appPrefix = "app_" + std::to_string(accountId) + "_";
     {
         std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
@@ -499,7 +658,10 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::PrefetchAccountAppFolders
 }
 
 bool GoogleDriveProvider::IsCoreMetadataFile(const std::string& name) const {
-    return name == "state.cloudredirect" || name == "stats.json";
+    return name == "state.cloudredirect" ||
+           name == "stats.json" ||
+           name == "cn.cloudredirect" ||
+           name == "cn.dat";
 }
 
 GoogleDriveProvider::LookupStatus GoogleDriveProvider::EnsureCoreMetadataPrefetched() {
@@ -514,9 +676,10 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::EnsureCoreMetadataPrefetc
     }
 
     // One files.list across app-created files (drive.file scope) populates all
-    // state.cloudredirect and stats.json IDs at once instead of 100-unit per-app searches.
+    // core metadata IDs (state/stats/cn/legacy cn.dat) at once instead of 100-unit per-app searches.
     const std::string q =
-        "(name='state.cloudredirect' or name='stats.json')"
+        "(name='state.cloudredirect' or name='stats.json'"
+        " or name='cn.cloudredirect' or name='cn.dat')"
         " and mimeType!='application/vnd.google-apps.folder'"
         " and trashed=false";
     std::string pageToken;
@@ -596,6 +759,12 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::LookupAppFolder(uint32_t 
     if (accountStatus != LookupStatus::Exists) return accountStatus;
 
     auto prefetchStatus = PrefetchAccountAppFolders(accountId, accountFolder);
+    if (prefetchStatus == LookupStatus::Missing) {
+        // Stale disk-cached account folder was invalidated; re-resolve live once.
+        accountStatus = LookupAccountFolder(accountId, &accountFolder);
+        if (accountStatus != LookupStatus::Exists) return accountStatus;
+        prefetchStatus = PrefetchAccountAppFolders(accountId, accountFolder);
+    }
     if (prefetchStatus == LookupStatus::Error) return LookupStatus::Error;
     if (prefetchStatus == LookupStatus::Missing) return LookupStatus::Missing;
 
@@ -682,6 +851,7 @@ std::string GoogleDriveProvider::GetRootFolder() {
     if (!id.empty()) {
         std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
         m_folders["root"] = id;
+        SavePersistentFolderCacheLocked();
     }
     return id;
 }
@@ -720,6 +890,7 @@ std::string GoogleDriveProvider::GetAccountFolder(uint32_t accountId) {
         m_folders[key] = id;
         m_missingFolders.erase(key);
         m_ambiguousAppFolders.erase(key);
+        SavePersistentFolderCacheLocked();
     }
     return id;
 }
@@ -1785,9 +1956,9 @@ ICloudProvider::DownloadStatus GoogleDriveProvider::DownloadWithStatus(
             return DownloadStatus::Error;
         }
         cachedId = GetCachedFileId(leafName, parentId);
-        // Legacy per-app stats.json files are frozen; if absent in a fresh full metadata
-        // prefetch (and not a duplicate key), avoid a per-app 100-unit files.list probe.
-        if (cachedId.empty() && leafName == "stats.json") {
+        // Legacy per-app stats.json and cn.dat files are frozen formats; if absent in a
+        // fresh full metadata prefetch (and not a duplicate key), skip a 100-unit files.list.
+        if (cachedId.empty() && (leafName == "stats.json" || leafName == "cn.dat")) {
             std::string key = BuildChildCacheKey(parentId, leafName);
             std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
             if (!m_ambiguousMetaFiles.count(key)) {
@@ -1953,6 +2124,23 @@ ICloudProvider::ExistsStatus GoogleDriveProvider::CheckExists(const std::string&
     auto status = ResolvePath(accountId, appId, relFilename, parentId, leafName, /*create=*/false);
     if (status == LookupStatus::Missing) return ExistsStatus::Missing;
     if (status != LookupStatus::Exists) return ExistsStatus::Error;
+
+    // Fast path for frozen legacy metadata cleanup probes (e.g., RemoveCloudMetadataIfPresent
+    // checking for cn.dat after every FetchCloudCN).
+    if (leafName == "cn.dat" || leafName == "stats.json") {
+        std::string cachedId = GetCachedFileId(leafName, parentId);
+        if (cachedId.empty()) {
+            auto pf = EnsureCoreMetadataPrefetched();
+            if (pf != LookupStatus::Exists) return ExistsStatus::Error;
+            cachedId = GetCachedFileId(leafName, parentId);
+            if (cachedId.empty()) {
+                std::string key = BuildChildCacheKey(parentId, leafName);
+                std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+                if (!m_ambiguousMetaFiles.count(key)) return ExistsStatus::Missing;
+            }
+        }
+        if (!cachedId.empty()) return ExistsStatus::Exists;
+    }
 
     auto fileStatus = FindFileInFolderStatus(leafName, parentId);
     if (fileStatus == LookupStatus::Exists) return ExistsStatus::Exists;

@@ -457,11 +457,16 @@ private:
 
 class MockTokenStore : public ITokenStore {
 public:
+    explicit MockTokenStore(std::string refreshTok = "test_refresh_tok")
+        : m_refreshTok(std::move(refreshTok)) {}
     std::string Read(const std::string&) override {
-        return "{\"access_token\":\"test_access_tok\",\"refresh_token\":\"test_refresh_tok\",\"expires_at\":4102444800}";
+        return "{\"access_token\":\"test_access_tok\",\"refresh_token\":\"" + m_refreshTok +
+               "\",\"expires_at\":4102444800}";
     }
     bool Write(const std::string&, const std::string&) override { return true; }
     bool IsEncryptionAvailable() const override { return true; }
+private:
+    std::string m_refreshTok;
 };
 
 std::unique_ptr<GoogleDriveProvider> MakeTestProvider(MockDriveServer& srv,
@@ -1246,10 +1251,12 @@ void VerifyS3StyleProvider(ICloudProvider& prov, const char* label,
 
 void TestAccountAppFolderPrefetchAndDuplicateSafety() {
     MockDriveServer srv;
-    // Seed 10 existing apps under account 12345, plus 1 duplicate folder pair for app 9999.
+    // Seed 10 existing apps under account 12345 (with both state.cloudredirect and cn.cloudredirect),
+    // plus 1 duplicate folder pair for app 9999.
     for (int i = 0; i < 10; ++i) {
         std::string appStr = std::to_string(2000 + i);
         srv.seedFile({"CloudRedirect", "12345", appStr}, "state.cloudredirect", "state_" + appStr);
+        srv.seedFile({"CloudRedirect", "12345", appStr}, "cn.cloudredirect", std::to_string(i + 1));
     }
     // Manually add two folders named "9999" under account 12345 to verify duplicate handling.
     std::string acctFolderId;
@@ -1290,7 +1297,8 @@ void TestAccountAppFolderPrefetchAndDuplicateSafety() {
                 "50-app probe with folder+metadata prefetch must stay <= 4 listCalls (got " +
                 std::to_string(srv.metrics.listCalls) + ")");
 
-    // Now download state.cloudredirect for all 10 existing apps: must use 0 extra listCalls!
+    // Now download state.cloudredirect + cn.cloudredirect and CheckExists(cn.dat) for all 10 apps:
+    // must use 0 extra files.list calls!
     int listsBeforeStates = srv.metrics.listCalls;
     for (int i = 0; i < 10; ++i) {
         std::vector<uint8_t> out;
@@ -1300,9 +1308,19 @@ void TestAccountAppFolderPrefetchAndDuplicateSafety() {
                     "prefetched state.cloudredirect must download cleanly");
         EXPECT_EQ(std::string(out.begin(), out.end()), "state_" + appStr,
                   "prefetched state.cloudredirect content must match");
+
+        auto cnSt = prov->DownloadWithStatus("12345/" + appStr + "/cn.cloudredirect", out);
+        EXPECT_TRUE(cnSt == ICloudProvider::DownloadStatus::Ok,
+                    "prefetched cn.cloudredirect must download cleanly");
+        EXPECT_EQ(std::string(out.begin(), out.end()), std::to_string(i + 1),
+                  "prefetched cn.cloudredirect content must match");
+
+        auto legacyCn = prov->CheckExists("12345/" + appStr + "/cn.dat");
+        EXPECT_TRUE(legacyCn == ICloudProvider::ExistsStatus::Missing,
+                    "absent legacy cn.dat must report Missing without extra files.list");
     }
     EXPECT_EQ(srv.metrics.listCalls, listsBeforeStates,
-              "downloading all 10 state.cloudredirect files must use 0 extra files.list calls");
+              "downloading 10 state+cn files and checking 10 cn.dat files must use 0 extra files.list calls");
 
     // Duplicate app folder "9999" must not be negative-cached; accessing it triggers direct lookup.
     std::vector<uint8_t> dupOut;
@@ -1422,6 +1440,179 @@ void TestStatsStoreSeedNonBlockingAndLegacyMarkers() {
     std::filesystem::remove_all(tmpRoot, ec);
 }
 
+void TestPersistentFolderCacheSelfHealingAndAccountIsolation() {
+    auto tmpDir = std::filesystem::temp_directory_path() / "cr_gdrive_folder_cache_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+    std::string tokenPath = (tmpDir / "tokens_gdrive.json").string();
+    std::string cachePath = (tmpDir / "gdrive_folder_cache.json").string();
+
+    MockDriveServer srv;
+    for (int i = 0; i < 5; ++i) {
+        std::string appStr = std::to_string(5000 + i);
+        srv.seedFile({"CloudRedirect", "777", appStr}, "state.cloudredirect", "v1_" + appStr);
+    }
+
+    // Launch 1: cold start discovers root + account folders and writes disk cache.
+    {
+        auto p1 = std::make_unique<GoogleDriveProvider>();
+        p1->InitForTesting(std::make_unique<MockTransport>(&srv),
+                           std::make_unique<MockTokenStore>("refresh_account_A"),
+                           tokenPath);
+        p1->SetTimingForTesting(0, 0);
+        std::vector<uint8_t> out;
+        EXPECT_TRUE(p1->DownloadWithStatus("777/5000/state.cloudredirect", out) ==
+                        ICloudProvider::DownloadStatus::Ok,
+                    "cold start download succeeds");
+        p1->Shutdown();
+    }
+    EXPECT_TRUE(std::filesystem::exists(cachePath), "persistent folder cache file created");
+    {
+        std::ifstream cf(cachePath);
+        std::string raw((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+        EXPECT_TRUE(raw.find("refresh_account_A") == std::string::npos,
+                    "folder cache must NEVER contain raw refresh token");
+    }
+
+    // Launch 2: warm start reuses disk-cached root + account IDs -> ONLY 2 files.list total
+    // (1 account app-folder prefetch + 1 core metadata prefetch), saving 200 quota units!
+    int listsBeforeWarm = srv.metrics.listCalls;
+    {
+        auto p2 = std::make_unique<GoogleDriveProvider>();
+        p2->InitForTesting(std::make_unique<MockTransport>(&srv),
+                           std::make_unique<MockTokenStore>("refresh_account_A"),
+                           tokenPath);
+        p2->SetTimingForTesting(0, 0);
+        for (int i = 0; i < 5; ++i) {
+            std::vector<uint8_t> out;
+            std::string appStr = std::to_string(5000 + i);
+            EXPECT_TRUE(p2->DownloadWithStatus("777/" + appStr + "/state.cloudredirect", out) ==
+                            ICloudProvider::DownloadStatus::Ok,
+                        "warm start download succeeds");
+            EXPECT_EQ(std::string(out.begin(), out.end()), "v1_" + appStr,
+                      "warm start content matches");
+        }
+        p2->Shutdown();
+    }
+    int warmLists = srv.metrics.listCalls - listsBeforeWarm;
+    EXPECT_EQ(warmLists, 2, "warm start across 5 apps must use exactly 2 files.list calls");
+
+    // Self-healing test: trash old account folder on Drive and recreate a new one with fresh saves.
+    std::string oldAcctId;
+    {
+        std::lock_guard<std::mutex> lk(srv.mtx);
+        for (auto& [id, e] : srv.entries) {
+            if (e.isFolder && e.name == "777" && !e.trashed) {
+                oldAcctId = id;
+                e.trashed = true;
+            } else if (!e.trashed && e.parentId == oldAcctId) {
+                e.trashed = true;
+            }
+        }
+        // Trash old children under oldAcctId as well.
+        for (auto& [id, e] : srv.entries) {
+            if (e.parentId == oldAcctId) e.trashed = true;
+        }
+    }
+    srv.seedFile({"CloudRedirect", "777", "5000"}, "state.cloudredirect", "recreated_5000");
+
+    {
+        auto p3 = std::make_unique<GoogleDriveProvider>();
+        p3->InitForTesting(std::make_unique<MockTransport>(&srv),
+                           std::make_unique<MockTokenStore>("refresh_account_A"),
+                           tokenPath);
+        p3->SetTimingForTesting(0, 0);
+        std::vector<uint8_t> out;
+        EXPECT_TRUE(p3->DownloadWithStatus("777/5000/state.cloudredirect", out) ==
+                        ICloudProvider::DownloadStatus::Ok,
+                    "stale disk-cached account folder must self-heal when trashed on Drive");
+        EXPECT_EQ(std::string(out.begin(), out.end()), "recreated_5000",
+                  "self-healed lookup must fetch recreated save state");
+        p3->Shutdown();
+    }
+
+    // Account isolation test: a different refresh token must ignore account A's cached IDs.
+    int listsBeforeOtherAccount = srv.metrics.listCalls;
+    {
+        auto p4 = std::make_unique<GoogleDriveProvider>();
+        p4->InitForTesting(std::make_unique<MockTransport>(&srv),
+                           std::make_unique<MockTokenStore>("refresh_account_B"),
+                           tokenPath);
+        p4->SetTimingForTesting(0, 0);
+        std::vector<uint8_t> out;
+        EXPECT_TRUE(p4->DownloadWithStatus("777/5000/state.cloudredirect", out) ==
+                        ICloudProvider::DownloadStatus::Ok,
+                    "different Google account resolves cleanly");
+        p4->Shutdown();
+    }
+    int otherAcctLists = srv.metrics.listCalls - listsBeforeOtherAccount;
+    EXPECT_TRUE(otherAcctLists >= 4,
+                "different Google account must ignore another account's folder cache (got " +
+                std::to_string(otherAcctLists) + ")");
+
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
+void TestLegacyPlaytimeCheckedMarkers() {
+    auto tmpRoot = std::filesystem::temp_directory_path() / "cr_stats_pt_marker_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpRoot, ec);
+    std::filesystem::create_directories(tmpRoot, ec);
+
+    std::atomic<int> calls2001{0}, calls2002{0};
+    std::atomic<bool> fail2002{true};
+
+    auto setup = [&]() {
+        StatsStore::ResetForTesting();
+        StatsStore::Init(tmpRoot.string(), "");
+        StatsStore::SetAccountIdProvider([]() -> uint32_t { return 88888; });
+        StatsStore::SetNamespacePredicate([](uint32_t) { return true; });
+        StatsStore::SetCloudProvider(
+            [](std::unordered_map<uint32_t, std::string>& out) -> bool { out.clear(); return true; },
+            [](const std::unordered_map<uint32_t, std::string>&) {},
+            nullptr, nullptr);
+        StatsStore::SetCloudLegacyPlaytimeCheckedPull(
+            [&](uint32_t appId, std::string& outJson) -> StatsStore::LegacyPullStatus {
+                if (appId == 2001) {
+                    calls2001.fetch_add(1);
+                    return StatsStore::LegacyPullStatus::Missing;
+                }
+                if (appId == 2002) {
+                    calls2002.fetch_add(1);
+                    if (fail2002.load()) return StatsStore::LegacyPullStatus::Error;
+                    outJson = "{\"LastPlayed\":\"1700000000\",\"Playtime\":\"77\",\"Playtime2wks\":\"12\"}";
+                    return StatsStore::LegacyPullStatus::Found;
+                }
+                return StatsStore::LegacyPullStatus::Missing;
+            });
+    };
+
+    std::vector<uint32_t> apps = {2001, 2002};
+    setup();
+    StatsStore::SeedApps(apps);
+    EXPECT_EQ(calls2001.load(), 1, "first launch probes playtime 2001 once");
+    EXPECT_EQ(calls2002.load(), 1, "first launch probes playtime 2002 once");
+
+    // Second launch: 2001 was confirmed Missing -> 0 calls; 2002 had Error -> retried and recovered!
+    fail2002.store(false);
+    setup();
+    StatsStore::SeedApps(apps);
+    EXPECT_EQ(calls2001.load(), 1, "confirmed-missing legacy playtime must mark done on launch 1");
+    EXPECT_EQ(calls2002.load(), 2, "transient-error legacy playtime must retry on launch 2");
+    EXPECT_EQ(StatsStore::Snapshot(2002).playtime.minutesForever, (uint32_t)77,
+              "recovered legacy playtime minutes preserved");
+
+    // Third launch: both 2001 and 2002 are done -> 0 calls!
+    setup();
+    StatsStore::SeedApps(apps);
+    EXPECT_EQ(calls2001.load(), 1, "2001 stays done on launch 3");
+    EXPECT_EQ(calls2002.load(), 2, "2002 stays done on launch 3");
+
+    StatsStore::ResetForTesting();
+    std::filesystem::remove_all(tmpRoot, ec);
+}
+
 void TestS3AndR2BehavioralCompatibility() {
     S3Provider s3;
     VerifyS3StyleProvider(
@@ -1471,6 +1662,8 @@ int main() {
     TestS3AndR2BehavioralCompatibility();
     TestAccountAppFolderPrefetchAndDuplicateSafety();
     TestStatsStoreSeedNonBlockingAndLegacyMarkers();
+    TestPersistentFolderCacheSelfHealingAndAccountIsolation();
+    TestLegacyPlaytimeCheckedMarkers();
 
     if (g_failures == 0) {
         std::cout << "[PASS] All google_drive_sync_tests passed!\n";

@@ -69,6 +69,8 @@ private:
     bool m_coreMetaPrefetched = false;
     std::unordered_set<std::string> m_ambiguousMetaFiles;  // duplicate parent/name pairs deferred to FindFileInFolderStatus
     std::unordered_map<std::string, std::string> m_files;
+    std::unordered_set<std::string> m_diskCachedFolderIds; // IDs loaded from disk cache (verified if empty)
+    bool m_diskCacheLoaded = false;
     std::recursive_mutex m_folderMtx;
     std::recursive_mutex m_folderCreateMtx;  // serializes find-or-create to prevent duplicate folders
     std::mutex m_prefetchMtx;                // coalesces concurrent account folder prefetches
@@ -91,6 +93,11 @@ private:
     void InvalidateFolderById(const std::string& folderId);
     LookupStatus FindDriveFolderStatus(const std::string& name, const std::string& parentId,
                                        std::string* outId = nullptr);
+    std::string PersistentFolderCachePath() const;
+    std::string CurrentAccountSignature() const;
+    void LoadPersistentFolderCacheLocked();
+    void SavePersistentFolderCacheLocked();
+    LookupStatus VerifyFolderStillActive(const std::string& folderId);
     LookupStatus LookupRootFolder(std::string* outId = nullptr);
     LookupStatus LookupAccountFolder(uint32_t accountId, std::string* outId = nullptr);
     LookupStatus PrefetchAccountAppFolders(uint32_t accountId, const std::string& accountFolderId);

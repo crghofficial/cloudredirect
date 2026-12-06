@@ -32,6 +32,7 @@ void SetCloudProvider(CloudPullAllFn pullAll, CloudPushAllFn pushAll,
 // Optional error-aware legacy pull: distinguishes Missing (safe to mark migrated)
 // from transient Error (retry on a later launch).
 void SetCloudLegacyCheckedPull(CloudPullLegacyCheckedFn pullLegacyChecked);
+void SetCloudLegacyPlaytimeCheckedPull(CloudPullLegacyCheckedFn pullLegacyPlaytimeChecked);
 // Optional conditional pull: avoids downloading/re-parsing unchanged stats.json.
 void SetCloudConditionalPull(CloudPullIfModifiedFn pullIfModified);
 

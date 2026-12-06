@@ -710,11 +710,21 @@ ConditionalMetadataFetch FetchCloudMetadataIfModified(uint32_t accountId, uint32
 
 bool DownloadLegacyPlaytimeBlob(uint32_t accountId, uint32_t appId,
                                 std::vector<uint8_t>& outData) {
+    return FetchLegacyPlaytimeBlobStatus(accountId, appId, outData) == MetadataFetch::Ok;
+}
+
+MetadataFetch FetchLegacyPlaytimeBlobStatus(uint32_t accountId, uint32_t appId,
+                                            std::vector<uint8_t>& outData) {
     outData.clear();
-    if (!g_provider || !g_provider->IsAuthenticated()) return false;
+    if (!g_provider || !g_provider->IsAuthenticated()) return MetadataFetch::Error;
     std::string path = CloudBlobPath(accountId, CloudIntercept::kAccountScopeAppId,
                                      CloudIntercept::AccountPlaytimeFilename(appId));
-    return g_provider->Download(path, outData) && !outData.empty();
+    auto st = g_provider->DownloadWithStatus(path, outData);
+    if (st == ICloudProvider::DownloadStatus::Ok) {
+        return outData.empty() ? MetadataFetch::Missing : MetadataFetch::Ok;
+    }
+    if (st == ICloudProvider::DownloadStatus::Missing) return MetadataFetch::Missing;
+    return MetadataFetch::Error;
 }
 
 static void EnqueueCloudDelete(const std::string& cloudPath) {

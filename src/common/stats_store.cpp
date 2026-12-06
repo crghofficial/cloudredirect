@@ -49,6 +49,7 @@ static CloudPullLegacyFn g_cloudPullLegacy;
 static CloudPullLegacyCheckedFn g_cloudPullLegacyChecked;
 // Reads a single first-format playtime blob (Playtime/<appId>.bin) from the cloud.
 static CloudPullLegacyPlaytimeFn g_cloudPullLegacyPlaytime;
+static CloudPullLegacyCheckedFn g_cloudPullLegacyPlaytimeChecked;
 
 // Cached account blob (appId -> stats JSON). Guarded by g_mutex.
 static std::unordered_map<uint32_t, std::string> g_cloudBlobByApp;
@@ -119,6 +120,11 @@ void SetCloudProvider(CloudPullAllFn pullAll, CloudPushAllFn pushAll,
 void SetCloudLegacyCheckedPull(CloudPullLegacyCheckedFn pullLegacyChecked) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_cloudPullLegacyChecked = std::move(pullLegacyChecked);
+}
+
+void SetCloudLegacyPlaytimeCheckedPull(CloudPullLegacyCheckedFn pullLegacyPlaytimeChecked) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_cloudPullLegacyPlaytimeChecked = std::move(pullLegacyPlaytimeChecked);
 }
 
 void SetCloudConditionalPull(CloudPullIfModifiedFn pullIfModified) {
@@ -754,6 +760,7 @@ void ResetForTesting() {
     g_lastSeenAccountId = 0;
     g_diskAccountId = 0;
     g_cloudPullLegacyChecked = nullptr;
+    g_cloudPullLegacyPlaytimeChecked = nullptr;
     g_cloudPullIfModified = nullptr;
     g_seedDone.store(false, std::memory_order_release);
 }
@@ -2073,11 +2080,13 @@ static void MigrateLegacyPlaytimeBins(const std::vector<uint32_t>& appIds) {
     // Pass 2: cloud copies (the .bin may exist only in the cloud). Per-app guarded:
     // skip apps already recovered, retry the rest. Max-merge prefers higher local/cloud.
     CloudPullLegacyPlaytimeFn pullPt;
+    CloudPullLegacyCheckedFn pullPtChecked;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         pullPt = g_cloudPullLegacyPlaytime;
+        pullPtChecked = g_cloudPullLegacyPlaytimeChecked;
     }
-    if (!pullPt) return;
+    if (!pullPt && !pullPtChecked) return;
     ec.clear();   // ec was threaded through pass-1 fs calls; only trust it fresh
     fs::create_directories(cloudMarkerDir, ec);
     if (ec) {
@@ -2087,9 +2096,9 @@ static void MigrateLegacyPlaytimeBins(const std::vector<uint32_t>& appIds) {
             ec.message().c_str());
         return;
     }
-    // Marker contents: "done" once recovered/given up; a number = empty-pull attempts
-    // so far (retry next launch). After kMaxTries empties we stop -- the format is
-    // frozen, so a missing bin won't appear.
+    // Marker contents: "done" once recovered/confirmed-absent/given up; a number =
+    // legacy unchecked empty-pull attempts so far. With pullPtChecked, a confirmed
+    // Missing marks "done" immediately while transient Error stays retryable.
     static const int kMaxTries = 8;
     for (uint32_t appId : appIds) {
         if (appId == 0) continue;
@@ -2104,13 +2113,26 @@ static void MigrateLegacyPlaytimeBins(const std::vector<uint32_t>& appIds) {
                 try { tries = std::stoi(s); } catch (...) {}
             }
         }
-        std::string json = pullPt(appId);          // network, off-lock
-        if (json.empty()) {
-            if (++tries >= kMaxTries)
-                std::ofstream(mk.string(), std::ios::trunc) << "done";  // give up
-            else
-                std::ofstream(mk.string(), std::ios::trunc) << tries;   // retry later
-            continue;
+        std::string json;
+        if (pullPtChecked) {
+            auto st = pullPtChecked(appId, json);   // network, off-lock
+            if (st == LegacyPullStatus::Error) {
+                // Transient API/network error: keep retryable on next launch.
+                continue;
+            }
+            if (st == LegacyPullStatus::Missing || json.empty()) {
+                std::ofstream(mk.string(), std::ios::trunc) << "done";
+                continue;
+            }
+        } else {
+            json = pullPt(appId);                   // network, off-lock
+            if (json.empty()) {
+                if (++tries >= kMaxTries)
+                    std::ofstream(mk.string(), std::ios::trunc) << "done";  // give up
+                else
+                    std::ofstream(mk.string(), std::ios::trunc) << tries;   // retry later
+                continue;
+            }
         }
         uint32_t mins, lastPlayed, twoWks;
         if (ParseLegacyPlaytimeBin(json, mins, lastPlayed, twoWks))

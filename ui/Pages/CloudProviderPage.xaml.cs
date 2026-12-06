@@ -1040,6 +1040,22 @@ public partial class CloudProviderPage : Page
         GDriveClearCustomButton.Visibility = (hasCreds && !customActive) ? Visibility.Visible : Visibility.Collapsed;
     }
 
+    private void GDriveSetupGuide_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "https://github.com/crghofficial/cloudredirect/blob/master/CUSTOM_GOOGLE_OAUTH.md",
+                UseShellExecute = true
+            });
+        }
+        catch (Exception ex)
+        {
+            _ = Services.Dialog.ShowErrorAsync(S.Get("Common_Error"), ex.Message);
+        }
+    }
+
     private void GDriveImportJson_Click(object sender, RoutedEventArgs e)
     {
         var dialog = new Microsoft.Win32.OpenFileDialog

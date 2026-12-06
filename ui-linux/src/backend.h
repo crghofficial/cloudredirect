@@ -33,6 +33,7 @@ class Backend : public QObject
 
 public:
     explicit Backend(QObject *parent = nullptr);
+    ~Backend() override;
     void setOAuthService(OAuthService *oauth) { m_oauth = oauth; }
 
     int managedAppCount() const;

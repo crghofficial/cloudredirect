@@ -352,10 +352,15 @@
                                TextWrapping="Wrap"
                                Margin="0,0,0,12" />
 
-                    <ui:Button x:Name="GDriveImportJsonButton"
-                               Content="Import Google OAuth JSON..."
-                               Click="GDriveImportJson_Click"
-                               Margin="0,0,0,12" />
+                    <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
+                        <ui:Button x:Name="GDriveImportJsonButton"
+                                   Content="Import Google OAuth JSON..."
+                                   Click="GDriveImportJson_Click"
+                                   Margin="0,0,8,0" />
+                        <ui:Button x:Name="GDriveSetupGuideButton"
+                                   Content="Setup Guide"
+                                   Click="GDriveSetupGuide_Click" />
+                    </StackPanel>
 
                     <TextBlock Text="OAuth Client ID"
                                Foreground="{DynamicResource TextFillColorPrimaryBrush}"

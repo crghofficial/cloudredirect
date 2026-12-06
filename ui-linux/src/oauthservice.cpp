@@ -348,7 +348,7 @@ void OAuthService::onNewConnection()
         } else if (code.isEmpty() || !stateValid) {
             html = "<html><body><h2>Error</h2><p>Invalid callback. Please try again.</p></body></html>";
         } else {
-            html = "<html><body><h2>Authorization Successful</h2><p>You can close this tab and return to CloudRedirect.</p></body></html>";
+            html = "<html><body><h2>Authorization Received</h2><p>Completing sign-in in CloudRedirect. You can close this tab and check the CloudRedirect window.</p></body></html>";
         }
 
         QByteArray response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n" + html.toUtf8();
@@ -414,7 +414,30 @@ void OAuthService::exchangeCodeForTokens(const QString &code, int retryCount)
         if (!self) return;
 
         if (reply->error() != QNetworkReply::NoError) {
-            // Retry once -- broken IPv6 fails instantly, retry gives IPv4 a chance
+            int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            QByteArray errBody = reply->readAll();
+            QString oauthErr;
+            QJsonDocument errDoc = QJsonDocument::fromJson(errBody);
+            if (errDoc.isObject()) {
+                oauthErr = errDoc.object().value("error").toString();
+            }
+
+            // Never retry permanent 4xx OAuth client/grant errors (e.g. wrong client_secret -> invalid_client).
+            if (httpStatus >= 400 && httpStatus < 500) {
+                QString detail;
+                if (oauthErr == "invalid_client" || oauthErr == "unauthorized_client") {
+                    detail = QString("Invalid OAuth Client ID or Client Secret (%1).").arg(oauthErr);
+                } else if (!oauthErr.isEmpty()) {
+                    detail = QString("Token exchange rejected (HTTP %1: %2).").arg(httpStatus).arg(oauthErr);
+                } else {
+                    detail = QString("Token exchange rejected (HTTP %1).").arg(httpStatus);
+                }
+                emit authFailed(m_provider, detail);
+                cancel();
+                return;
+            }
+
+            // Retry transient network errors once -- broken IPv6 fails instantly, retry gives IPv4 a chance
             if (retryCount < 2) {
                 qDebug() << "[OAuth] Token exchange failed, retrying:" << reply->errorString();
                 emit statusMessage("Retrying token exchange...");

@@ -204,6 +204,11 @@ Backend::Backend(QObject *parent)
     QTimer::singleShot(200, this, &Backend::fetchRemoteApps);
 }
 
+Backend::~Backend()
+{
+    discardPendingCustomGDriveOAuth();
+}
+
 void Backend::detectSteamPath()
 {
     QString home = realHomePath();

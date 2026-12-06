@@ -701,9 +701,19 @@ Page {
                             font.pointSize: 9
                         }
 
-                        Button {
-                            text: "Import Google OAuth JSON..."
-                            onClicked: gdriveOAuthJsonDialog.open()
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            Button {
+                                text: "Import Google OAuth JSON..."
+                                onClicked: gdriveOAuthJsonDialog.open()
+                            }
+
+                            Button {
+                                text: "Setup Guide"
+                                onClicked: Qt.openUrlExternally("https://github.com/crghofficial/cloudredirect/blob/master/CUSTOM_GOOGLE_OAUTH.md")
+                            }
                         }
 
                         ColumnLayout {
@@ -775,6 +785,15 @@ Page {
                                     statusText.text = "Custom Google OAuth credentials cleared."
                                 }
                             }
+                        }
+
+                        Label {
+                            visible: statusText.text !== ""
+                            text: statusText.text
+                            opacity: 0.85
+                            wrapMode: Text.WordWrap
+                            Layout.fillWidth: true
+                            font.pointSize: 9
                         }
                     }
                 }

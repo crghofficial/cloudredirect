@@ -24,17 +24,17 @@ This guide is for advanced users who want CloudRedirect to use their own persona
 2. Create a new project (for example, `CloudRedirect Personal`) and select it.
 3. Go to **APIs & Services → Library**, search for **Google Drive API**, and click **Enable**.
 
-## Step 2: Configure Google Auth Platform (OAuth consent screen)
+## Step 2: Configure the OAuth consent screen
 
-1. In Google Cloud Console, open **Google Auth Platform** (previously **APIs & Services → OAuth consent screen**).
-2. Complete the initial branding setup:
+1. In Google Cloud Console, open **APIs & Services → OAuth consent screen** (also shown as **Google Auth Platform** in the newer console layout).
+2. Complete the initial setup:
    - **App name:** anything recognizable to you (e.g., `CloudRedirect Personal`).
-   - **Audience / User Type:** choose **External** (for personal `@gmail.com` accounts).
+   - **User Type / Audience:** choose **External** (for personal `@gmail.com` accounts).
    - Add your email address for support and developer contact.
-3. Under **Data Access** (Scopes), add:
+3. Under **Scopes / Data Access**, add:
    - `https://www.googleapis.com/auth/drive.file`
    *(CloudRedirect only uses this single non-sensitive scope.)*
-4. Under **Audience → Test users**, add your own Google account email address if you keep the app in **Testing** mode.
+4. Under **Test users** (or **Audience → Test users**), add your own Google account email address if you keep the app in **Testing** mode.
 
 ### Testing mode vs. In Production (7-day refresh token expiry)
 
@@ -46,8 +46,8 @@ This guide is for advanced users who want CloudRedirect to use their own persona
 
 ## Step 3: Create a Desktop app OAuth 2.0 Client ID
 
-1. Go to **Google Auth Platform → Clients** (or **APIs & Services → Credentials**).
-2. Click **Create Client** (or **Create Credentials → OAuth client ID**).
+1. Go to **APIs & Services → Credentials** (or **Google Auth Platform → Clients**).
+2. Click **Create Credentials → OAuth client ID** (or **Create Client**).
 3. Choose **Application type: Desktop app** and give it a name (e.g., `CloudRedirect Desktop`).
 4. Click **Create**, then click **Download JSON** to save the `client_secret_*.json` file.
 

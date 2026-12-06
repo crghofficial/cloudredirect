@@ -11,6 +11,8 @@
 class ICloudProvider {
 public:
     enum class ExistsStatus { Missing, Exists, Error };
+    enum class DownloadStatus { Ok, Missing, Error };
+    enum class ConditionalDownloadStatus { Ok, NotModified, Missing, Error };
 
     virtual ~ICloudProvider() = default;
 
@@ -43,6 +45,32 @@ public:
 
     virtual bool Download(const std::string& path,
                           std::vector<uint8_t>& outData) = 0;
+
+    // Distinguishes confirmed absence from transient/API errors in one round-trip
+    // when overridden; default preserves existing provider behavior.
+    virtual DownloadStatus DownloadWithStatus(const std::string& path,
+                                              std::vector<uint8_t>& outData) {
+        if (Download(path, outData)) return DownloadStatus::Ok;
+        return CheckExists(path) == ExistsStatus::Missing
+            ? DownloadStatus::Missing
+            : DownloadStatus::Error;
+    }
+
+    // Downloads path only when its remote version differs from knownVersion.
+    // On Ok, populates outData and outVersion (opaque provider revision token).
+    // Default implementation always downloads for full compatibility with providers
+    // that do not expose cheap revision metadata.
+    virtual ConditionalDownloadStatus DownloadIfModified(
+        const std::string& path,
+        const std::string& /*knownVersion*/,
+        std::vector<uint8_t>& outData,
+        std::string& outVersion) {
+        outVersion.clear();
+        auto st = DownloadWithStatus(path, outData);
+        if (st == DownloadStatus::Ok) return ConditionalDownloadStatus::Ok;
+        if (st == DownloadStatus::Missing) return ConditionalDownloadStatus::Missing;
+        return ConditionalDownloadStatus::Error;
+    }
 
     virtual bool Remove(const std::string& path) = 0;
 
@@ -129,6 +157,10 @@ public:
                                const std::string& /*versionId*/) {
         return false;
     }
+
+    // Stable storage scope identifier for cache/marker/pending-op isolation
+    // (e.g., "gdrive:default" vs "gdrive:custom:<hash8>"). Must never contain secrets.
+    virtual std::string StorageScopeKey() const { return Name(); }
 };
 
 std::unique_ptr<ICloudProvider> CreateCloudProvider(const std::string& name);

@@ -39,6 +39,7 @@ int main(int argc, char *argv[])
     Backend backend;
     Deployer deployer;
     OAuthService oauthService;
+    backend.setOAuthService(&oauthService);
 
     engine.rootContext()->setContextProperty("backend", &backend);
     engine.rootContext()->setContextProperty("deployer", &deployer);

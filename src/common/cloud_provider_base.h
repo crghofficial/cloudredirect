@@ -14,6 +14,8 @@
 #include <vector>
 #include <cstdint>
 
+namespace Json { struct Value; }
+
 // Global counter of HTTP 429/403 rate-limit hits, incremented in ApiRequest.
 // Read/reset per batch in UploadBatch for throughput telemetry.
 extern std::atomic<uint64_t> g_rateLimitHits;
@@ -104,6 +106,12 @@ public:
     void Shutdown() override;
     bool IsAuthenticated() const override;
 
+    // Test hooks: inject fake transport/token store and override retry/spacing timings.
+    bool InitForTesting(std::unique_ptr<IHttpTransport> transport,
+                        std::unique_ptr<ITokenStore> tokenStore,
+                        const std::string& tokenPath = "test_tokens.json");
+    void SetTimingForTesting(int minSpacingMs, int backoffBaseMs);
+
     // Utility
 
     // Sentinel returned in appId for account-only prefix paths like "{accountId}/".
@@ -125,6 +133,13 @@ protected:
     virtual const char* AuthFailureName() const = 0;
     virtual const char* ApiHost() const = 0;
     virtual bool IsRateLimited(int status, const std::string& body) const = 0;
+    virtual bool IsTransientError(int status, const std::string& body) const;
+    virtual std::string DescribeError(int status, const std::string& body) const;
+    virtual int MinApiSpacingMs() const { return 60; }
+    // Optional provider hooks for OAuth client selection and token/client binding.
+    virtual bool PrepareOAuthClient() { return true; }
+    virtual bool ValidateTokenMetadata(const Json::Value& /*tokenObj*/) const { return true; }
+    virtual void WriteExtraTokenMetadata(Json::Value& /*tokenObj*/) const {}
 
     // Shared state
 
@@ -142,6 +157,13 @@ protected:
     int64_t m_lastRefreshFailTime = 0;
     static constexpr int64_t REFRESH_BACKOFF_SECS = 30;
     std::atomic<uint64_t> m_lastApiCallTick{0};
+    std::atomic<uint64_t> m_cooldownUntilTick{0};
+    std::atomic<int> m_consecutiveRateLimits{0};
+    std::atomic<int> m_minSpacingOverrideMs{-1};
+    std::atomic<int> m_backoffBaseMs{1000};
+    std::atomic<bool> m_shuttingDown{false};
+    mutable std::mutex m_shutdownMtx;
+    mutable std::condition_variable m_shutdownCv;
     bool m_initialized = false;
     AuthFailureCallback m_authFailureCb;
 
@@ -151,6 +173,13 @@ protected:
     // Shared methods
 
     void ThrottleApiCall();
+    int ParseRetryAfterMs(const HttpUtil::HttpResp& resp) const;
+    int ComputeBackoffMs(int attempt, const HttpUtil::HttpResp* resp = nullptr) const;
+    void RecordRateLimit(const HttpUtil::HttpResp& resp);
+    void RecordApiSuccess();
+    // Returns false if interrupted early by Shutdown().
+    bool SleepBackoffMs(int delayMs) const;
+    bool IsProviderShuttingDown() const { return m_shuttingDown.load(std::memory_order_acquire); }
     bool LoadTokens();
     bool SaveTokens();
     bool TokenValid() const;

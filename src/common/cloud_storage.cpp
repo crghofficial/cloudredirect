@@ -626,21 +626,21 @@ bool DownloadCloudMetadataWithLegacyFallback(uint32_t accountId, uint32_t appId,
         return true;
     }
 
-    if (g_provider->Download(canonicalPath, outData)) {
+    auto canonicalStatus = g_provider->DownloadWithStatus(canonicalPath, outData);
+    if (canonicalStatus == ICloudProvider::DownloadStatus::Ok) {
         ClearMissingMetadataPath(canonicalPath);
         return true;
     }
 
     if (!legacyName || !*legacyName) return false;
-    auto canonicalStatus = g_provider->CheckExists(canonicalPath);
-    if (canonicalStatus != ICloudProvider::ExistsStatus::Missing) {
+    if (canonicalStatus != ICloudProvider::DownloadStatus::Missing) {
         return false;
     }
     if (cacheableMissing) MarkMissingMetadataPath(canonicalPath);
 
     std::string legacyPath = CloudMetadataPath(accountId, appId, legacyName);
     if (cacheableMissing && IsKnownMissingMetadataPath(legacyPath)) return false;
-    if (!g_provider->Download(legacyPath, outData)) {
+    if (g_provider->DownloadWithStatus(legacyPath, outData) != ICloudProvider::DownloadStatus::Ok) {
         return false;
     }
     if (outUsedLegacy) *outUsedLegacy = true;
@@ -662,26 +662,69 @@ MetadataFetch FetchCloudMetadataStatus(uint32_t accountId, uint32_t appId,
     if (cacheableMissing && IsKnownMissingMetadataPath(canonicalPath))
         return MetadataFetch::Missing;
 
-    if (g_provider->Download(canonicalPath, outData)) {
+    auto status = g_provider->DownloadWithStatus(canonicalPath, outData);
+    if (status == ICloudProvider::DownloadStatus::Ok) {
         ClearMissingMetadataPath(canonicalPath);
         return MetadataFetch::Ok;
     }
-
-    auto status = g_provider->CheckExists(canonicalPath);
-    if (status == ICloudProvider::ExistsStatus::Missing) {
+    if (status == ICloudProvider::DownloadStatus::Missing) {
         if (cacheableMissing) MarkMissingMetadataPath(canonicalPath);
         return MetadataFetch::Missing;
     }
     return MetadataFetch::Error;
 }
 
+ConditionalMetadataFetch FetchCloudMetadataIfModified(uint32_t accountId, uint32_t appId,
+                                                      const char* canonicalName,
+                                                      const std::string& knownVersion,
+                                                      std::vector<uint8_t>& outData,
+                                                      std::string& outVersion) {
+    outData.clear();
+    outVersion.clear();
+    if (!g_provider || !g_provider->IsAuthenticated())
+        return ConditionalMetadataFetch::Error;
+
+    std::string canonicalPath = CloudMetadataPath(accountId, appId, canonicalName);
+    const bool cacheableMissing =
+        std::string_view(canonicalName) != kCNFilename &&
+        std::string_view(canonicalName) != kManifestFilename;
+
+    if (cacheableMissing && knownVersion.empty() && IsKnownMissingMetadataPath(canonicalPath))
+        return ConditionalMetadataFetch::Missing;
+
+    auto status = g_provider->DownloadIfModified(canonicalPath, knownVersion, outData, outVersion);
+    if (status == ICloudProvider::ConditionalDownloadStatus::Ok) {
+        ClearMissingMetadataPath(canonicalPath);
+        return ConditionalMetadataFetch::Ok;
+    }
+    if (status == ICloudProvider::ConditionalDownloadStatus::NotModified) {
+        ClearMissingMetadataPath(canonicalPath);
+        return ConditionalMetadataFetch::NotModified;
+    }
+    if (status == ICloudProvider::ConditionalDownloadStatus::Missing) {
+        if (cacheableMissing) MarkMissingMetadataPath(canonicalPath);
+        return ConditionalMetadataFetch::Missing;
+    }
+    return ConditionalMetadataFetch::Error;
+}
+
 bool DownloadLegacyPlaytimeBlob(uint32_t accountId, uint32_t appId,
                                 std::vector<uint8_t>& outData) {
+    return FetchLegacyPlaytimeBlobStatus(accountId, appId, outData) == MetadataFetch::Ok;
+}
+
+MetadataFetch FetchLegacyPlaytimeBlobStatus(uint32_t accountId, uint32_t appId,
+                                            std::vector<uint8_t>& outData) {
     outData.clear();
-    if (!g_provider || !g_provider->IsAuthenticated()) return false;
+    if (!g_provider || !g_provider->IsAuthenticated()) return MetadataFetch::Error;
     std::string path = CloudBlobPath(accountId, CloudIntercept::kAccountScopeAppId,
                                      CloudIntercept::AccountPlaytimeFilename(appId));
-    return g_provider->Download(path, outData) && !outData.empty();
+    auto st = g_provider->DownloadWithStatus(path, outData);
+    if (st == ICloudProvider::DownloadStatus::Ok) {
+        return outData.empty() ? MetadataFetch::Missing : MetadataFetch::Ok;
+    }
+    if (st == ICloudProvider::DownloadStatus::Missing) return MetadataFetch::Missing;
+    return MetadataFetch::Error;
 }
 
 static void EnqueueCloudDelete(const std::string& cloudPath) {
@@ -926,8 +969,28 @@ void Init(const std::string& localRoot, std::unique_ptr<ICloudProvider> provider
     TokenStore_Init(g_localRoot, g_provider.get());
     AppState_Init(g_provider.get());
 
-    LOG("[CloudStorage] Initialized. localRoot=%s provider=%s",
-        g_localRoot.c_str(), g_provider ? g_provider->Name() : "none (local-only)");
+    LOG("[CloudStorage] Initialized. localRoot=%s provider=%s scope=%s",
+        g_localRoot.c_str(),
+        g_provider ? g_provider->Name() : "none (local-only)",
+        g_provider ? g_provider->StorageScopeKey().c_str() : "local");
+
+    if (g_provider && !g_localRoot.empty()) {
+        std::string newScope = g_provider->StorageScopeKey();
+        auto scopePath = FileUtil::Utf8ToPath(g_localRoot) / "storage" / ".last_cloud_scope";
+        std::string prevScope;
+        {
+            std::ifstream sf(scopePath);
+            if (sf.good()) std::getline(sf, prevScope);
+        }
+        if (!prevScope.empty() && prevScope != newScope) {
+            LOG("[CloudStorage] Active cloud scope changed (%s -> %s); isolating caches and markers",
+                prevScope.c_str(), newScope.c_str());
+        }
+        std::error_code ec;
+        std::filesystem::create_directories(scopePath.parent_path(), ec);
+        std::ofstream out(scopePath, std::ios::trunc);
+        if (out.good()) out << newScope;
+    }
 
     // Prune stale conflict copies once per process launch (best-effort).
     PruneStaleConflictCopies(g_localRoot);
@@ -1308,11 +1371,14 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
         // the local manifest is a cache and goes stale before a download. Priority:
         // cloud state -> local manifest (offline) -> caller's expectedShaHex.
         std::string shaHex;
+        bool shaAuthoritativeFromCloud = false;
         auto cloud = FetchCloudStateForServe(accountId, appId);
         if (cloud.status == StateFetchStatus::Ok) {
             auto cit = cloud.state.files.find(filename);
-            if (cit != cloud.state.files.end() && !cit->second.sha.empty())
+            if (cit != cloud.state.files.end() && !cit->second.sha.empty()) {
                 shaHex = ShaToHex(cit->second.sha);
+                shaAuthoritativeFromCloud = true;
+            }
         }
         if (shaHex.empty()) {
             // Cloud state unavailable -> fall back to the local manifest cache.
@@ -1329,12 +1395,15 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
             LOG("[CloudStorage] RetrieveBlob: using caller expectedShaHex for %s", filename.c_str());
         }
 
-        // Cache-first: caller supplied cloud-authoritative SHA (from FetchCloudState).
-        // If local blob matches, skip network entirely.
-        if (!expectedShaHex.empty() && expectedShaHex == shaHex) {
+        // Cache-first: when we have a cloud-authoritative SHA (either from
+        // FetchCloudStateForServe above or supplied by the caller), skip the
+        // network download if the local cached blob matches that exact SHA-1.
+        bool canUseCacheFirst = !shaHex.empty() &&
+            (shaAuthoritativeFromCloud || (!expectedShaHex.empty() && expectedShaHex == shaHex));
+        if (canUseCacheFirst) {
             std::vector<uint8_t> cached;
             if (TryReadCachedBlob(localPath, filename, cached) &&
-                ShaToHex(FileUtil::SHA1(cached.data(), cached.size())) == expectedShaHex) {
+                ShaToHex(FileUtil::SHA1(cached.data(), cached.size())) == shaHex) {
                 LOG("[CloudStorage] RetrieveBlob: cache hit (cloud SHA match): %s (%zu bytes)",
                     filename.c_str(), cached.size());
                 if (found) *found = true;
@@ -1342,180 +1411,208 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
             }
         }
 
+        bool cloudTransientError = false;
+        bool confirmedCanonicalMissing = false;
+
         if (!shaHex.empty()) {
             std::vector<uint8_t> data;
             std::string canonicalPath = CloudBlobPathByNameAndSHA(accountId, appId, filename, shaHex);
 
             // Fast path: use blob index to resolve actual path in one call.
             std::string resolved = ResolveBlobCloudPath(accountId, appId, filename);
-            if (!resolved.empty() && g_provider->Download(resolved, data)) {
-                // Verify content SHA matches the manifest-expected hash.
-                std::string actualSha = ShaToHex(FileUtil::SHA1(data.data(), data.size()));
-                if (actualSha != shaHex) {
-                    LOG("[CloudStorage] RetrieveBlob: SHA MISMATCH via index %s: expected=%s actual=%s, rejecting",
-                        resolved.c_str(), shaHex.c_str(), actualSha.c_str());
-                    data.clear();
-                    // Fall through to the manual fallback paths below.
-                } else {
-                bool isCanonical = (resolved == canonicalPath);
-                LOG("[CloudStorage] RetrieveBlob: fetched via index (%s): %s (%zu bytes)",
-                    isCanonical ? "CAS" : "legacy", filename.c_str(), data.size());
-                const uint8_t* writeData = data.empty() ? nullptr : data.data();
-                LocalStorage::WriteFileNoIncrement(accountId, appId, filename, writeData, data.size());
-                // Promote non-canonical to CAS in background.
-                // (actualSha already verified == shaHex above)
-                if (!isCanonical) {
-                    CloudWorkQueue::WorkItem upload;
-                    upload.type = CloudWorkQueue::WorkItem::Upload;
-                    upload.cloudPath = canonicalPath;
-                    upload.data = data;
-                    upload.bestEffort = true;
-                    CloudWorkQueue::EnqueueWork(std::move(upload));
+            if (!resolved.empty()) {
+                auto idxStatus = g_provider->DownloadWithStatus(resolved, data);
+                if (idxStatus == ICloudProvider::DownloadStatus::Error) {
+                    cloudTransientError = true;
+                } else if (idxStatus == ICloudProvider::DownloadStatus::Ok) {
+                    // Verify content SHA matches the manifest-expected hash.
+                    std::string actualSha = ShaToHex(FileUtil::SHA1(data.data(), data.size()));
+                    if (actualSha != shaHex) {
+                        LOG("[CloudStorage] RetrieveBlob: SHA MISMATCH via index %s: expected=%s actual=%s, rejecting",
+                            resolved.c_str(), shaHex.c_str(), actualSha.c_str());
+                        data.clear();
+                        // Fall through to the manual fallback paths below.
+                    } else {
+                        bool isCanonical = (resolved == canonicalPath);
+                        LOG("[CloudStorage] RetrieveBlob: fetched via index (%s): %s (%zu bytes)",
+                            isCanonical ? "CAS" : "legacy", filename.c_str(), data.size());
+                        const uint8_t* writeData = data.empty() ? nullptr : data.data();
+                        LocalStorage::WriteFileNoIncrement(accountId, appId, filename, writeData, data.size());
+                        // Promote non-canonical to CAS in background.
+                        // (actualSha already verified == shaHex above)
+                        if (!isCanonical) {
+                            CloudWorkQueue::WorkItem upload;
+                            upload.type = CloudWorkQueue::WorkItem::Upload;
+                            upload.cloudPath = canonicalPath;
+                            upload.data = data;
+                            upload.bestEffort = true;
+                            CloudWorkQueue::EnqueueWork(std::move(upload));
 
-                    CloudWorkQueue::WorkItem del;
-                    del.type = CloudWorkQueue::WorkItem::Delete;
-                    del.cloudPath = resolved;
-                    del.bestEffort = true;
-                    CloudWorkQueue::EnqueueWork(std::move(del));
+                            CloudWorkQueue::WorkItem del;
+                            del.type = CloudWorkQueue::WorkItem::Delete;
+                            del.cloudPath = resolved;
+                            del.bestEffort = true;
+                            CloudWorkQueue::EnqueueWork(std::move(del));
+                        }
+                        if (found) *found = true;
+                        return data;
+                    } // end SHA-match else
                 }
-                if (found) *found = true;
-                return data;
-                } // end SHA-match else
             }
 
-            // Fallback: index miss or download failed -- try each path variant.
+            // Fallback: index miss or download failed -- only walk legacy paths when
+            // the cloud isn't already returning transient/rate-limit errors.
 
             // 1. Canonical: blobs/{filename}/{sha}
-            if (g_provider->Download(canonicalPath, data)) {
-                // SHA verification: provider should serve content matching
-                // the SHA-addressed path. Mismatch indicates provider corruption or bug.
-                std::string actualSha = ShaToHex(FileUtil::SHA1(data.data(), data.size()));
-                if (actualSha != shaHex) {
-                    LOG("[CloudStorage] RetrieveBlob: SHA MISMATCH on canonical path %s: expected=%s actual=%s, rejecting",
-                        canonicalPath.c_str(), shaHex.c_str(), actualSha.c_str());
-                    data.clear();
-                } else {
-                    LOG("[CloudStorage] RetrieveBlob: fetched from cloud (CAS %s): %s (%zu bytes)",
-                        shaHex.c_str(), filename.c_str(), data.size());
-                    const uint8_t* writeData = data.empty() ? nullptr : data.data();
-                    if (!LocalStorage::WriteFileNoIncrement(accountId, appId, filename,
-                                                        writeData, data.size())) {
-                        LOG("[CloudStorage] RetrieveBlob: WARNING - failed to cache %s locally, serving from cloud only",
-                            filename.c_str());
+            if (!cloudTransientError) {
+                auto canonStatus = g_provider->DownloadWithStatus(canonicalPath, data);
+                if (canonStatus == ICloudProvider::DownloadStatus::Error) {
+                    cloudTransientError = true;
+                } else if (canonStatus == ICloudProvider::DownloadStatus::Missing) {
+                    confirmedCanonicalMissing = true;
+                } else if (canonStatus == ICloudProvider::DownloadStatus::Ok) {
+                    // SHA verification: provider should serve content matching
+                    // the SHA-addressed path. Mismatch indicates provider corruption or bug.
+                    std::string actualSha = ShaToHex(FileUtil::SHA1(data.data(), data.size()));
+                    if (actualSha != shaHex) {
+                        LOG("[CloudStorage] RetrieveBlob: SHA MISMATCH on canonical path %s: expected=%s actual=%s, rejecting",
+                            canonicalPath.c_str(), shaHex.c_str(), actualSha.c_str());
+                        data.clear();
+                    } else {
+                        LOG("[CloudStorage] RetrieveBlob: fetched from cloud (CAS %s): %s (%zu bytes)",
+                            shaHex.c_str(), filename.c_str(), data.size());
+                        const uint8_t* writeData = data.empty() ? nullptr : data.data();
+                        if (!LocalStorage::WriteFileNoIncrement(accountId, appId, filename,
+                                                            writeData, data.size())) {
+                            LOG("[CloudStorage] RetrieveBlob: WARNING - failed to cache %s locally, serving from cloud only",
+                                filename.c_str());
+                        }
+                        if (found) *found = true;
+                        return data;
                     }
-                    if (found) *found = true;
-                    return data;
                 }
             }
 
             // 2. Legacy CAS layout: blobs/{sha} (from previous SHA-only CAS).
             std::string legacyShaPath = CloudBlobPathBySHA(accountId, appId, shaHex);
-            if (g_provider->Download(legacyShaPath, data)) {
-                std::string actualSha = ShaToHex(FileUtil::SHA1(data.data(), data.size()));
-                if (actualSha != shaHex) {
-                    LOG("[CloudStorage] RetrieveBlob: SHA MISMATCH on legacy CAS path %s: expected=%s actual=%s, rejecting",
-                        legacyShaPath.c_str(), shaHex.c_str(), actualSha.c_str());
-                    data.clear();
-                } else {
-                    LOG("[CloudStorage] RetrieveBlob: fetched from legacy CAS path (sha=%s): %s (%zu bytes)",
-                        shaHex.c_str(), filename.c_str(), data.size());
-                    const uint8_t* writeData = data.empty() ? nullptr : data.data();
-                    if (!LocalStorage::WriteFileNoIncrement(accountId, appId, filename,
-                                                        writeData, data.size())) {
-                        LOG("[CloudStorage] RetrieveBlob: WARNING - failed to cache %s locally (legacy CAS fallback)",
-                            filename.c_str());
+            if (!cloudTransientError) {
+                auto legShaStatus = g_provider->DownloadWithStatus(legacyShaPath, data);
+                if (legShaStatus == ICloudProvider::DownloadStatus::Error) {
+                    cloudTransientError = true;
+                } else if (legShaStatus == ICloudProvider::DownloadStatus::Ok) {
+                    std::string actualSha = ShaToHex(FileUtil::SHA1(data.data(), data.size()));
+                    if (actualSha != shaHex) {
+                        LOG("[CloudStorage] RetrieveBlob: SHA MISMATCH on legacy CAS path %s: expected=%s actual=%s, rejecting",
+                            legacyShaPath.c_str(), shaHex.c_str(), actualSha.c_str());
+                        data.clear();
+                    } else {
+                        LOG("[CloudStorage] RetrieveBlob: fetched from legacy CAS path (sha=%s): %s (%zu bytes)",
+                            shaHex.c_str(), filename.c_str(), data.size());
+                        const uint8_t* writeData = data.empty() ? nullptr : data.data();
+                        if (!LocalStorage::WriteFileNoIncrement(accountId, appId, filename,
+                                                            writeData, data.size())) {
+                            LOG("[CloudStorage] RetrieveBlob: WARNING - failed to cache %s locally (legacy CAS fallback)",
+                                filename.c_str());
+                        }
+                        // Promote to canonical CAS path in background.
+                        CloudWorkQueue::WorkItem upload;
+                        upload.type = CloudWorkQueue::WorkItem::Upload;
+                        upload.cloudPath = canonicalPath;
+                        upload.data = data;
+                        upload.bestEffort = true;
+                        CloudWorkQueue::EnqueueWork(std::move(upload));
+
+                        CloudWorkQueue::WorkItem del;
+                        del.type = CloudWorkQueue::WorkItem::Delete;
+                        del.cloudPath = legacyShaPath;
+                        del.bestEffort = true;
+                        CloudWorkQueue::EnqueueWork(std::move(del));
+
+                        if (found) *found = true;
+                        return data;
                     }
-                    // Promote to canonical CAS path in background.
-                    CloudWorkQueue::WorkItem upload;
-                    upload.type = CloudWorkQueue::WorkItem::Upload;
-                    upload.cloudPath = canonicalPath;
-                    upload.data = data;
-                    upload.bestEffort = true;
-                    CloudWorkQueue::EnqueueWork(std::move(upload));
-
-                    CloudWorkQueue::WorkItem del;
-                    del.type = CloudWorkQueue::WorkItem::Delete;
-                    del.cloudPath = legacyShaPath;
-                    del.bestEffort = true;
-                    CloudWorkQueue::EnqueueWork(std::move(del));
-
-                    if (found) *found = true;
-                    return data;
                 }
             }
 
             // 3. Pre-CAS legacy: blobs/{filename}
             std::string legacyPath = CloudBlobPath(accountId, appId, filename);
-            if (g_provider->Download(legacyPath, data)) {
-                std::string actualSha = ShaToHex(FileUtil::SHA1(data.data(), data.size()));
-                if (actualSha != shaHex) {
-                    LOG("[CloudStorage] RetrieveBlob: SHA MISMATCH on legacy path %s: expected=%s actual=%s, rejecting",
-                        legacyPath.c_str(), shaHex.c_str(), actualSha.c_str());
-                    data.clear();
-                } else {
-                    LOG("[CloudStorage] RetrieveBlob: fetched from legacy filename path: %s (%zu bytes)",
-                        filename.c_str(), data.size());
-                    const uint8_t* writeData = data.empty() ? nullptr : data.data();
-                    if (!LocalStorage::WriteFileNoIncrement(accountId, appId, filename,
-                                                        writeData, data.size())) {
-                        LOG("[CloudStorage] RetrieveBlob: WARNING - failed to cache %s locally (legacy fallback)",
-                            filename.c_str());
+            if (!cloudTransientError) {
+                auto legStatus = g_provider->DownloadWithStatus(legacyPath, data);
+                if (legStatus == ICloudProvider::DownloadStatus::Error) {
+                    cloudTransientError = true;
+                } else if (legStatus == ICloudProvider::DownloadStatus::Ok) {
+                    std::string actualSha = ShaToHex(FileUtil::SHA1(data.data(), data.size()));
+                    if (actualSha != shaHex) {
+                        LOG("[CloudStorage] RetrieveBlob: SHA MISMATCH on legacy path %s: expected=%s actual=%s, rejecting",
+                            legacyPath.c_str(), shaHex.c_str(), actualSha.c_str());
+                        data.clear();
+                    } else {
+                        LOG("[CloudStorage] RetrieveBlob: fetched from legacy filename path: %s (%zu bytes)",
+                            filename.c_str(), data.size());
+                        const uint8_t* writeData = data.empty() ? nullptr : data.data();
+                        if (!LocalStorage::WriteFileNoIncrement(accountId, appId, filename,
+                                                            writeData, data.size())) {
+                            LOG("[CloudStorage] RetrieveBlob: WARNING - failed to cache %s locally (legacy fallback)",
+                                filename.c_str());
+                        }
+                        // Promote to CAS in background so next download hits on first try.
+                        CloudWorkQueue::WorkItem upload;
+                        upload.type = CloudWorkQueue::WorkItem::Upload;
+                        upload.cloudPath = canonicalPath;
+                        upload.data = data;
+                        upload.bestEffort = true;
+                        CloudWorkQueue::EnqueueWork(std::move(upload));
+
+                        CloudWorkQueue::WorkItem del;
+                        del.type = CloudWorkQueue::WorkItem::Delete;
+                        del.cloudPath = legacyPath;
+                        del.bestEffort = true;
+                        CloudWorkQueue::EnqueueWork(std::move(del));
+
+                        if (found) *found = true;
+                        return data;
                     }
-                    // Promote to CAS in background so next download hits on first try.
-                    CloudWorkQueue::WorkItem upload;
-                    upload.type = CloudWorkQueue::WorkItem::Upload;
-                    upload.cloudPath = canonicalPath;
-                    upload.data = data;
-                    upload.bestEffort = true;
-                    CloudWorkQueue::EnqueueWork(std::move(upload));
-
-                    CloudWorkQueue::WorkItem del;
-                    del.type = CloudWorkQueue::WorkItem::Delete;
-                    del.cloudPath = legacyPath;
-                    del.bestEffort = true;
-                    CloudWorkQueue::EnqueueWork(std::move(del));
-
-                    if (found) *found = true;
-                    return data;
                 }
             }
 
             // 4. Content-hash fallback: bytes for this SHA may live under a different
             //    filename's CAS dir (see shaToPath). Serve any path holding the SHA --
             //    byte-identical by definition.
-            std::string shaPath = ResolveBlobCloudPathBySHA(accountId, appId, shaHex);
-            if (!shaPath.empty() && shaPath != canonicalPath &&
-                g_provider->Download(shaPath, data)) {
-                std::string actualSha = ShaToHex(FileUtil::SHA1(data.data(), data.size()));
-                if (actualSha != shaHex) {
-                    LOG("[CloudStorage] RetrieveBlob: SHA MISMATCH on content-hash path %s: expected=%s actual=%s, rejecting",
-                        shaPath.c_str(), shaHex.c_str(), actualSha.c_str());
-                    data.clear();
-                } else {
-                    LOG("[CloudStorage] RetrieveBlob: fetched by content hash (sha=%s, stored under other filename %s): %s (%zu bytes)",
-                        shaHex.c_str(), shaPath.c_str(), filename.c_str(), data.size());
-                    const uint8_t* writeData = data.empty() ? nullptr : data.data();
-                    LocalStorage::WriteFileNoIncrement(accountId, appId, filename,
-                                                       writeData, data.size());
-                    // Promote a copy to this filename's canonical path so the next
-                    // request hits first try. Don't delete the source -- another
-                    // filename references it.
-                    CloudWorkQueue::WorkItem upload;
-                    upload.type = CloudWorkQueue::WorkItem::Upload;
-                    upload.cloudPath = canonicalPath;
-                    upload.data = data;
-                    upload.bestEffort = true;
-                    CloudWorkQueue::EnqueueWork(std::move(upload));
+            if (!cloudTransientError) {
+                std::string shaPath = ResolveBlobCloudPathBySHA(accountId, appId, shaHex);
+                if (!shaPath.empty() && shaPath != canonicalPath &&
+                    g_provider->DownloadWithStatus(shaPath, data) == ICloudProvider::DownloadStatus::Ok) {
+                    std::string actualSha = ShaToHex(FileUtil::SHA1(data.data(), data.size()));
+                    if (actualSha != shaHex) {
+                        LOG("[CloudStorage] RetrieveBlob: SHA MISMATCH on content-hash path %s: expected=%s actual=%s, rejecting",
+                            shaPath.c_str(), shaHex.c_str(), actualSha.c_str());
+                        data.clear();
+                    } else {
+                        LOG("[CloudStorage] RetrieveBlob: fetched by content hash (sha=%s, stored under other filename %s): %s (%zu bytes)",
+                            shaHex.c_str(), shaPath.c_str(), filename.c_str(), data.size());
+                        const uint8_t* writeData = data.empty() ? nullptr : data.data();
+                        LocalStorage::WriteFileNoIncrement(accountId, appId, filename,
+                                                           writeData, data.size());
+                        // Promote a copy to this filename's canonical path so the next
+                        // request hits first try. Don't delete the source -- another
+                        // filename references it.
+                        CloudWorkQueue::WorkItem upload;
+                        upload.type = CloudWorkQueue::WorkItem::Upload;
+                        upload.cloudPath = canonicalPath;
+                        upload.data = data;
+                        upload.bestEffort = true;
+                        CloudWorkQueue::EnqueueWork(std::move(upload));
 
-                    if (found) *found = true;
-                    return data;
+                        if (found) *found = true;
+                        return data;
+                    }
                 }
             }
         } else {
             // No SHA in manifest -- try legacy filename path.
             std::string legacyPath = CloudBlobPath(accountId, appId, filename);
             std::vector<uint8_t> data;
-            if (g_provider->Download(legacyPath, data)) {
+            if (g_provider->DownloadWithStatus(legacyPath, data) == ICloudProvider::DownloadStatus::Ok) {
                 LOG("[CloudStorage] RetrieveBlob: fetched from legacy path (no manifest SHA): %s (%zu bytes)",
                     filename.c_str(), data.size());
                 const uint8_t* writeData = data.empty() ? nullptr : data.data();
@@ -1538,11 +1635,15 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
                 auto cachedSha = ShaToHex(FileUtil::SHA1(cached.data(), cached.size()));
                 if (cachedSha == shaHex) {
                     // Cache SHA matches. Heal (re-upload) only on confirmed Missing,
-                    // not on transient errors where the blob still exists.
+                    // never on transient errors where the blob still exists.
                     std::string casPath =
                         CloudBlobPathByNameAndSHA(accountId, appId, filename, shaHex);
-                    if (g_provider->CheckExists(casPath) ==
-                            ICloudProvider::ExistsStatus::Missing) {
+                    bool shouldHeal = confirmedCanonicalMissing;
+                    if (!shouldHeal && !cloudTransientError) {
+                        shouldHeal = (g_provider->CheckExists(casPath) ==
+                                      ICloudProvider::ExistsStatus::Missing);
+                    }
+                    if (shouldHeal) {
                         LOG("[CloudStorage] RetrieveBlob: cloud blob missing, healing from cache "
                             "(re-upload) and serving: %s (%zu bytes)", filename.c_str(), cached.size());
                         CloudWorkQueue::WorkItem heal;
@@ -3175,6 +3276,33 @@ std::unique_ptr<ICloudProvider> CreateCloudProvider(const std::string& name) {
 std::string ResolveProviderTokenPath(const std::string& configDir,
                                      const std::string& configJson,
                                      const std::string& provider) {
+    if (provider == "gdrive" && !configJson.empty()) {
+        Json::Value root = Json::Parse(configJson);
+        if (root.type == Json::Type::Object &&
+            root.has("gdrive_oauth_mode") &&
+            root["gdrive_oauth_mode"].type == Json::Type::String &&
+            root["gdrive_oauth_mode"].str() == "custom") {
+            auto ts = CreateTokenStore();
+            GoogleDriveProvider::OAuthClientConfig cfg;
+            std::string err;
+            if (!GoogleDriveProvider::LoadActiveOAuthConfig(
+                    configDir, configJson, ts.get(), cfg, &err) || !cfg.isCustom) {
+                LOG("[CloudStorage] Custom Google Drive OAuth mode active but credentials invalid (%s); "
+                    "refusing to fall back to default token", err.c_str());
+                return "";
+            }
+            std::string dir = configDir;
+            if (!dir.empty() && dir.back() != '/' && dir.back() != '\\') {
+#ifdef _WIN32
+                dir += '\\';
+#else
+                dir += '/';
+#endif
+            }
+            return dir + GoogleDriveProvider::CustomTokenFilename(cfg.clientId);
+        }
+    }
+
     if (!configJson.empty()) {
         Json::Value root = Json::Parse(configJson);
         if (root.type == Json::Type::Object) {

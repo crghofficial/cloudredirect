@@ -10,6 +10,8 @@
 #include <atomic>
 #include <mutex>
 #include <vector>
+#include <cctype>
+#include <cstring>
 
 #ifdef _WIN32
 #include <bcrypt.h>
@@ -31,6 +33,22 @@ std::string GoogleDriveProvider::BuildRefreshBody(const std::string& refreshToke
         "&client_secret=" + UrlEncode(CLIENT_SECRET) +
         "&refresh_token=" + UrlEncode(refreshToken) +
         "&grant_type=refresh_token";
+}
+
+static bool ContainsIgnoreCase(const std::string& haystack, const char* needle) {
+    if (!needle || !*needle) return true;
+    size_t nlen = std::strlen(needle);
+    if (haystack.size() < nlen) return false;
+    for (size_t i = 0; i + nlen <= haystack.size(); ++i) {
+        size_t j = 0;
+        while (j < nlen &&
+               std::tolower(static_cast<unsigned char>(haystack[i + j])) ==
+                   std::tolower(static_cast<unsigned char>(needle[j]))) {
+            ++j;
+        }
+        if (j == nlen) return true;
+    }
+    return false;
 }
 
 static std::string SanitizeLogField(const std::string& raw, size_t maxLen) {
@@ -104,7 +122,15 @@ GoogleDriveProvider::ApiErrorInfo GoogleDriveProvider::ParseApiError(
             info.scope = "per-user";
         } else if (info.reason == "rateLimitExceeded") {
             info.isRateLimit = true;
-            info.scope = "project/general";
+            // Drive's unit-based "Total Query Cost" per-user quota reports
+            // reason=rateLimitExceeded with "per user" in the error message.
+            if (ContainsIgnoreCase(info.message, "per user") ||
+                ContainsIgnoreCase(info.message, "peruser") ||
+                ContainsIgnoreCase(body, "per user")) {
+                info.scope = "per-user";
+            } else {
+                info.scope = "project/general";
+            }
         } else if (info.reason == "sharingRateLimitExceeded") {
             info.isRateLimit = true;
             info.scope = "sharing";
@@ -245,6 +271,17 @@ void GoogleDriveProvider::InvalidateFolderById(const std::string& folderId) {
     for (auto it = m_folders.begin(); it != m_folders.end(); ) {
         if (it->second == folderId) {
             LOG("[GDrive] Cache invalidate: %s -> %s", it->first.c_str(), it->second.c_str());
+            if (it->first.rfind("acct_", 0) == 0) {
+                try {
+                    uint32_t acctId = (uint32_t)std::stoul(it->first.substr(5));
+                    m_accountPrefetchedAt.erase(acctId);
+                    std::string appPrefix = "app_" + std::to_string(acctId) + "_";
+                    for (auto ait = m_ambiguousAppFolders.begin(); ait != m_ambiguousAppFolders.end(); ) {
+                        if (ait->rfind(appPrefix, 0) == 0) ait = m_ambiguousAppFolders.erase(ait);
+                        else ++ait;
+                    }
+                } catch (...) {}
+            }
             it = m_folders.erase(it);
         } else {
             ++it;
@@ -255,6 +292,14 @@ void GoogleDriveProvider::InvalidateFolderById(const std::string& folderId) {
     for (auto it = m_folders.begin(); it != m_folders.end(); ) {
         if (it->first.rfind(prefix, 0) == 0) {
             it = m_folders.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    for (auto it = m_missingFolders.begin(); it != m_missingFolders.end(); ) {
+        if (it->first.rfind(prefix, 0) == 0) {
+            it = m_missingFolders.erase(it);
         } else {
             ++it;
         }
@@ -377,10 +422,86 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::LookupAccountFolder(uint3
     return status;
 }
 
+GoogleDriveProvider::LookupStatus GoogleDriveProvider::PrefetchAccountAppFolders(
+    uint32_t accountId, const std::string& accountFolderId) {
+    static constexpr auto kAccountPrefetchTTL = std::chrono::seconds(60);
+    std::lock_guard<std::mutex> prefetchLock(m_prefetchMtx);
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+        auto pit = m_accountPrefetchedAt.find(accountId);
+        if (pit != m_accountPrefetchedAt.end() &&
+            std::chrono::steady_clock::now() - pit->second < kAccountPrefetchTTL) {
+            return LookupStatus::Exists;
+        }
+    }
+
+    std::string q = "'" + EscapeQuery(accountFolderId) + "' in parents"
+                    " and mimeType='application/vnd.google-apps.folder'"
+                    " and trashed=false";
+    std::string pageToken;
+    std::unordered_map<std::string, std::string> uniqueIds;
+    std::unordered_set<std::string> duplicateNames;
+
+    do {
+        std::string url = "/drive/v3/files?q=" + UrlEncode(q) +
+                          "&fields=nextPageToken,files(id,name,createdTime)"
+                          "&orderBy=createdTime&pageSize=1000";
+        if (!pageToken.empty()) url += "&pageToken=" + UrlEncode(pageToken);
+        auto r = ApiGet(url);
+        if (r.status == 404) {
+            InvalidateFolderById(accountFolderId);
+            return LookupStatus::Missing;
+        }
+        if (r.status != 200) return LookupStatus::Error;
+        auto j = Json::Parse(r.body);
+        auto& files = j["files"];
+        for (size_t i = 0; i < files.size(); ++i) {
+            std::string id = files[i]["id"].str();
+            std::string name = files[i]["name"].str();
+            if (id.empty() || name.empty()) continue;
+            if (duplicateNames.count(name)) continue;
+            auto it = uniqueIds.find(name);
+            if (it == uniqueIds.end()) {
+                uniqueIds.emplace(std::move(name), std::move(id));
+            } else {
+                // Defer duplicate folder merging to FindDriveFolderStatus on access.
+                duplicateNames.insert(name);
+                uniqueIds.erase(it);
+            }
+        }
+        pageToken = j["nextPageToken"].str();
+    } while (!pageToken.empty());
+
+    std::string appPrefix = "app_" + std::to_string(accountId) + "_";
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+        for (auto it = m_ambiguousAppFolders.begin(); it != m_ambiguousAppFolders.end(); ) {
+            if (it->rfind(appPrefix, 0) == 0) it = m_ambiguousAppFolders.erase(it);
+            else ++it;
+        }
+        for (const auto& [name, id] : uniqueIds) {
+            std::string key = appPrefix + name;
+            m_folders[key] = id;
+            m_missingFolders.erase(key);
+            CacheFolderChild(accountFolderId, name, id);
+        }
+        for (const auto& name : duplicateNames) {
+            std::string key = appPrefix + name;
+            m_folders.erase(key);
+            m_missingFolders.erase(key);
+            m_ambiguousAppFolders.insert(key);
+        }
+        m_accountPrefetchedAt[accountId] = std::chrono::steady_clock::now();
+    }
+    LOG("[GDrive] Prefetched %zu app folder(s) for account %u (%zu duplicate name(s))",
+        uniqueIds.size(), accountId, duplicateNames.size());
+    return LookupStatus::Exists;
+}
+
 GoogleDriveProvider::LookupStatus GoogleDriveProvider::LookupAppFolder(uint32_t accountId,
                                                                         uint32_t appId,
                                                                         std::string* outId) {
-    static constexpr auto kNegativeCacheTTL = std::chrono::minutes(5);
+    static constexpr auto kAccountPrefetchTTL = std::chrono::seconds(60);
     std::string key = "app_" + std::to_string(accountId) + "_" + std::to_string(appId);
     {
         std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
@@ -389,11 +510,11 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::LookupAppFolder(uint32_t 
             if (outId) *outId = it->second;
             return LookupStatus::Exists;
         }
-        auto neg = m_missingFolders.find(key);
-        if (neg != m_missingFolders.end()) {
-            if (std::chrono::steady_clock::now() - neg->second < kNegativeCacheTTL)
-                return LookupStatus::Missing;
-            m_missingFolders.erase(neg); // expired
+        auto pit = m_accountPrefetchedAt.find(accountId);
+        if (pit != m_accountPrefetchedAt.end() &&
+            std::chrono::steady_clock::now() - pit->second < kAccountPrefetchTTL &&
+            !m_ambiguousAppFolders.count(key)) {
+            return LookupStatus::Missing;
         }
     }
 
@@ -401,15 +522,37 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::LookupAppFolder(uint32_t 
     auto accountStatus = LookupAccountFolder(accountId, &accountFolder);
     if (accountStatus != LookupStatus::Exists) return accountStatus;
 
+    auto prefetchStatus = PrefetchAccountAppFolders(accountId, accountFolder);
+    if (prefetchStatus == LookupStatus::Error) return LookupStatus::Error;
+    if (prefetchStatus == LookupStatus::Missing) return LookupStatus::Missing;
+
+    bool needsDirectLookup = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+        auto it = m_folders.find(key);
+        if (it != m_folders.end()) {
+            if (outId) *outId = it->second;
+            return LookupStatus::Exists;
+        }
+        if (m_ambiguousAppFolders.count(key)) {
+            needsDirectLookup = true;
+        } else {
+            return LookupStatus::Missing;
+        }
+    }
+
+    if (!needsDirectLookup) return LookupStatus::Missing;
+
     std::string id;
     auto status = FindDriveFolderStatus(std::to_string(appId), accountFolder, &id);
     if (status == LookupStatus::Exists) {
         std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
         m_folders[key] = id;
+        m_ambiguousAppFolders.erase(key);
         if (outId) *outId = id;
     } else if (status == LookupStatus::Missing) {
         std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
-        m_missingFolders[key] = std::chrono::steady_clock::now();
+        m_ambiguousAppFolders.erase(key);
     }
     return status;
 }
@@ -503,6 +646,7 @@ std::string GoogleDriveProvider::GetAccountFolder(uint32_t accountId) {
         std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
         m_folders[key] = id;
         m_missingFolders.erase(key);
+        m_ambiguousAppFolders.erase(key);
     }
     return id;
 }
@@ -540,6 +684,7 @@ std::string GoogleDriveProvider::GetAppFolder(uint32_t accountId, uint32_t appId
         std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
         m_folders[key] = id;
         m_missingFolders.erase(key);
+        m_ambiguousAppFolders.erase(key);
     }
     return id;
 }
@@ -566,6 +711,7 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::ResolveSubfolders(
         if (!seg.empty()) {
             std::string cacheKey = BuildChildCacheKey(current, seg);
 
+            static constexpr auto kSubfolderMissingTTL = std::chrono::seconds(60);
             {
                 std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
                 auto it = m_folders.find(cacheKey);
@@ -573,6 +719,14 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::ResolveSubfolders(
                     current = it->second;
                     start = (slash != std::string::npos) ? slash + 1 : relDir.size();
                     continue;
+                }
+                if (!create) {
+                    auto neg = m_missingFolders.find(cacheKey);
+                    if (neg != m_missingFolders.end()) {
+                        if (std::chrono::steady_clock::now() - neg->second < kSubfolderMissingTTL)
+                            return LookupStatus::Missing;
+                        m_missingFolders.erase(neg);
+                    }
                 }
             }
 
@@ -584,7 +738,11 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::ResolveSubfolders(
                 return LookupStatus::Error;
             }
             if (lookupStatus == LookupStatus::Missing) {
-                if (!create) return LookupStatus::Missing;
+                if (!create) {
+                    std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+                    m_missingFolders[cacheKey] = std::chrono::steady_clock::now();
+                    return LookupStatus::Missing;
+                }
                 if (!createLock.owns_lock()) createLock.lock();
                 // Re-check cache after acquiring the creation lock.
                 {
@@ -604,6 +762,7 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::ResolveSubfolders(
             {
                 std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
                 m_folders[cacheKey] = id;
+                m_missingFolders.erase(cacheKey);
                 current = id;
             }
         }

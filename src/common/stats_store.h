@@ -17,6 +17,8 @@ using CloudPushAllFn =
     std::function<void(const std::unordered_map<uint32_t, std::string>& all)>;
 // Read one legacy per-app blob for migration into the account blob.
 using CloudPullLegacyFn = std::function<std::string(uint32_t appId)>;
+enum class LegacyPullStatus { Found, Missing, Error };
+using CloudPullLegacyCheckedFn = std::function<LegacyPullStatus(uint32_t appId, std::string& outJson)>;
 // Read one legacy Playtime/<appId>.bin for migration recovery.
 using CloudPullLegacyPlaytimeFn = std::function<std::string(uint32_t appId)>;
 enum class CloudPullStatus { Updated, NotModified, Failed };
@@ -27,6 +29,9 @@ using CloudPullIfModifiedFn = std::function<CloudPullStatus(
 void SetCloudProvider(CloudPullAllFn pullAll, CloudPushAllFn pushAll,
                       CloudPullLegacyFn pullLegacy = nullptr,
                       CloudPullLegacyPlaytimeFn pullLegacyPlaytime = nullptr);
+// Optional error-aware legacy pull: distinguishes Missing (safe to mark migrated)
+// from transient Error (retry on a later launch).
+void SetCloudLegacyCheckedPull(CloudPullLegacyCheckedFn pullLegacyChecked);
 // Optional conditional pull: avoids downloading/re-parsing unchanged stats.json.
 void SetCloudConditionalPull(CloudPullIfModifiedFn pullIfModified);
 

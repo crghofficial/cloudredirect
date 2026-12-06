@@ -494,6 +494,12 @@ void TestErrorReasonParsing() {
     EXPECT_TRUE(e2.isRateLimit, "rateLimitExceeded should be rate-limited");
     EXPECT_EQ(e2.scope, "project/general", "scope should distinguish project/general");
 
+    auto e2b = GoogleDriveProvider::ParseApiError(
+        403, "{\"error\":{\"errors\":[{\"domain\":\"usageLimits\",\"reason\":\"rateLimitExceeded\",\"message\":\"Quota exceeded for quota metric 'Total Query Cost' and limit 'Units per minute per user' of service 'drive.googleapis.com'.\"}]}}");
+    EXPECT_TRUE(e2b.isRateLimit, "Total Query Cost per-user 403 should be rate-limited");
+    EXPECT_EQ(e2b.reason, "rateLimitExceeded", "reason preserved");
+    EXPECT_EQ(e2b.scope, "per-user", "message mentioning 'per user' must classify as per-user");
+
     auto e3 = GoogleDriveProvider::ParseApiError(
         403, "{\"error\":{\"errors\":[{\"domain\":\"usageLimits\",\"reason\":\"dailyLimitExceeded\",\"message\":\"Daily Limit Exceeded\"}]}}");
     EXPECT_TRUE(e3.isRateLimit, "dailyLimitExceeded should be rate-limited");
@@ -1233,6 +1239,171 @@ void VerifyS3StyleProvider(ICloudProvider& prov, const char* label,
     g_mockTokenJsonOverride.clear();
 }
 
+void TestAccountAppFolderPrefetchAndDuplicateSafety() {
+    MockDriveServer srv;
+    // Seed 10 existing apps under account 12345, plus 1 duplicate folder pair for app 9999.
+    for (int i = 0; i < 10; ++i) {
+        std::string appStr = std::to_string(2000 + i);
+        srv.seedFile({"CloudRedirect", "12345", appStr}, "state.cloudredirect", "state_" + appStr);
+    }
+    // Manually add two folders named "9999" under account 12345 to verify duplicate handling.
+    std::string acctFolderId;
+    {
+        std::lock_guard<std::mutex> lk(srv.mtx);
+        for (const auto& [id, e] : srv.entries) {
+            if (e.isFolder && e.name == "12345") { acctFolderId = id; break; }
+        }
+        DriveEntry d1;
+        d1.id = srv.newId();
+        d1.name = "9999";
+        d1.parentId = acctFolderId;
+        d1.isFolder = true;
+        d1.createdTime = "2026-01-01T00:00:00Z";
+        srv.entries[d1.id] = d1;
+
+        DriveEntry d2;
+        d2.id = srv.newId();
+        d2.name = "9999";
+        d2.parentId = acctFolderId;
+        d2.isFolder = true;
+        d2.createdTime = "2026-01-02T00:00:00Z";
+        srv.entries[d2.id] = d2;
+    }
+
+    auto prov = MakeTestProvider(srv);
+    // Probe 50 apps: 10 exist on Drive (without stats.json), 40 have no folder at all.
+    for (int i = 0; i < 50; ++i) {
+        std::vector<uint8_t> out;
+        auto st = prov->DownloadWithStatus("12345/" + std::to_string(2000 + i) + "/stats.json", out);
+        EXPECT_TRUE(st == ICloudProvider::DownloadStatus::Missing,
+                    "absent stats.json should report Missing");
+    }
+    // Expected listCalls:
+    //   1 (CloudRedirect root) + 1 (account 12345) + 1 (account app-folder prefetch)
+    //   + 10 (stats.json lookup only inside the 10 existing app folders) = 13 total!
+    // Without prefetch, 50 missing/existing apps would require 50+ folder list calls alone.
+    EXPECT_TRUE(srv.metrics.listCalls <= 14,
+                "50-app probe with prefetch must stay <= 14 listCalls (got " +
+                std::to_string(srv.metrics.listCalls) + ")");
+
+    // Duplicate app folder "9999" must not be negative-cached; accessing it triggers direct lookup.
+    std::vector<uint8_t> dupOut;
+    auto dupSt = prov->DownloadWithStatus("12345/9999/stats.json", dupOut);
+    EXPECT_TRUE(dupSt == ICloudProvider::DownloadStatus::Missing,
+                "duplicate folder access should resolve cleanly and report missing stats.json");
+
+    // Verify missing subfolder negative cache: probing 10 missing Playtime bins hits
+    // "blobs" subfolder lookup once instead of 10 times.
+    int beforePlaytimeLists = srv.metrics.listCalls;
+    for (int i = 0; i < 10; ++i) {
+        std::vector<uint8_t> out;
+        prov->DownloadWithStatus("12345/0/blobs/Playtime/" + std::to_string(3000 + i) + ".bin", out);
+    }
+    int playtimeLists = srv.metrics.listCalls - beforePlaytimeLists;
+    EXPECT_TRUE(playtimeLists <= 2,
+                "repeated missing Playtime subfolder probes must be negative-cached (got " +
+                std::to_string(playtimeLists) + ")");
+
+    prov->Shutdown();
+}
+
+void TestStatsStoreSeedNonBlockingAndLegacyMarkers() {
+    auto tmpRoot = std::filesystem::temp_directory_path() / "cr_stats_seed_marker_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpRoot, ec);
+    std::filesystem::create_directories(tmpRoot, ec);
+
+    StatsStore::ResetForTesting();
+    StatsStore::Init(tmpRoot.string(), "");
+    StatsStore::SetAccountIdProvider([]() -> uint32_t { return 77777; });
+    StatsStore::SetNamespacePredicate([](uint32_t) { return true; });
+
+    std::atomic<int> calls1001{0}, calls1002{0}, calls1003{0};
+    std::atomic<bool> fail1003{true};
+    std::atomic<bool> legacy1001Finished{false};
+
+    StatsStore::SetCloudProvider(
+        [](std::unordered_map<uint32_t, std::string>& out) -> bool {
+            out.clear();
+            return true;
+        },
+        [](const std::unordered_map<uint32_t, std::string>&) {},
+        nullptr,
+        nullptr);
+    StatsStore::SetCloudLegacyCheckedPull(
+        [&](uint32_t appId, std::string& outJson) -> StatsStore::LegacyPullStatus {
+            if (appId == 1001) {
+                calls1001.fetch_add(1);
+                std::this_thread::sleep_for(std::chrono::milliseconds(180));
+                outJson = "{\"playtime\":{\"forever\":45,\"last_two_weeks\":45,\"last_played\":1700000000,\"windows\":45,\"mac\":0,\"linux\":0}}";
+                legacy1001Finished.store(true);
+                return StatsStore::LegacyPullStatus::Found;
+            }
+            if (appId == 1002) {
+                calls1002.fetch_add(1);
+                return StatsStore::LegacyPullStatus::Missing;
+            }
+            if (appId == 1003) {
+                calls1003.fetch_add(1);
+                if (fail1003.load()) return StatsStore::LegacyPullStatus::Error;
+                outJson = "{\"playtime\":{\"forever\":90,\"last_two_weeks\":90,\"last_played\":1700000000,\"windows\":90,\"mac\":0,\"linux\":0}}";
+                return StatsStore::LegacyPullStatus::Found;
+            }
+            return StatsStore::LegacyPullStatus::Missing;
+        });
+
+    std::vector<uint32_t> apps = {1001, 1002, 1003};
+    std::thread seedThread([&]() { StatsStore::SeedApps(apps); });
+
+    // WaitForSeed must unblock BEFORE the slow legacy migration sleep finishes.
+    EXPECT_TRUE(StatsStore::WaitForSeed(2000), "WaitForSeed must succeed promptly");
+    EXPECT_TRUE(!legacy1001Finished.load(),
+                "WaitForSeed must release before background MigrateLegacyBlobs finishes");
+    seedThread.join();
+
+    EXPECT_EQ(calls1001.load(), 1, "first launch queries legacy 1001 once");
+    EXPECT_EQ(calls1002.load(), 1, "first launch queries legacy 1002 once");
+    EXPECT_EQ(calls1003.load(), 1, "first launch queries legacy 1003 once");
+    EXPECT_EQ(StatsStore::Snapshot(1001).playtime.minutesForever, (uint32_t)45,
+              "migrated legacy app 1001 playtime merged into live cache");
+
+    // Simulate a second Steam launch (fresh in-memory store, same disk markers).
+    fail1003.store(false);
+    StatsStore::ResetForTesting();
+    StatsStore::Init(tmpRoot.string(), "");
+    StatsStore::SetAccountIdProvider([]() -> uint32_t { return 77777; });
+    StatsStore::SetNamespacePredicate([](uint32_t) { return true; });
+    StatsStore::SetCloudProvider(
+        [](std::unordered_map<uint32_t, std::string>& out) -> bool {
+            out.clear();
+            return true;
+        },
+        [](const std::unordered_map<uint32_t, std::string>&) {},
+        nullptr,
+        nullptr);
+    StatsStore::SetCloudLegacyCheckedPull(
+        [&](uint32_t appId, std::string& outJson) -> StatsStore::LegacyPullStatus {
+            if (appId == 1001) { calls1001.fetch_add(1); return StatsStore::LegacyPullStatus::Missing; }
+            if (appId == 1002) { calls1002.fetch_add(1); return StatsStore::LegacyPullStatus::Missing; }
+            if (appId == 1003) {
+                calls1003.fetch_add(1);
+                outJson = "{\"playtime\":{\"forever\":90,\"last_two_weeks\":90,\"last_played\":1700000000,\"windows\":90,\"mac\":0,\"linux\":0}}";
+                return StatsStore::LegacyPullStatus::Found;
+            }
+            return StatsStore::LegacyPullStatus::Missing;
+        });
+
+    StatsStore::SeedApps(apps);
+    EXPECT_EQ(calls1001.load(), 1, "already-migrated app 1001 must NOT be re-queried on next launch");
+    EXPECT_EQ(calls1002.load(), 1, "confirmed-missing app 1002 must NOT be re-queried on next launch");
+    EXPECT_EQ(calls1003.load(), 2, "transient-error app 1003 MUST be retried on next launch");
+    EXPECT_EQ(StatsStore::Snapshot(1003).playtime.minutesForever, (uint32_t)90,
+              "retried app 1003 legacy playtime recovered after transient error clears");
+
+    StatsStore::ResetForTesting();
+    std::filesystem::remove_all(tmpRoot, ec);
+}
+
 void TestS3AndR2BehavioralCompatibility() {
     S3Provider s3;
     VerifyS3StyleProvider(
@@ -1280,6 +1451,8 @@ int main() {
     TestShutdownInterruptsCooldownImmediately();
     TestOneDriveBehavioralCompatibility();
     TestS3AndR2BehavioralCompatibility();
+    TestAccountAppFolderPrefetchAndDuplicateSafety();
+    TestStatsStoreSeedNonBlockingAndLegacyMarkers();
 
     if (g_failures == 0) {
         std::cout << "[PASS] All google_drive_sync_tests passed!\n";

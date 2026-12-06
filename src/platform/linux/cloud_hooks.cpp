@@ -489,6 +489,25 @@ static void EnsureInitialized() {
                     return std::string(reinterpret_cast<const char*>(data.data()), data.size());
                 return std::string();
             });
+        // Error-aware legacy pull: distinguishes confirmed Missing from transient API errors
+        // so MigrateLegacyBlobs can permanently mark absent apps without losing data on 403/5xx.
+        StatsStore::SetCloudLegacyCheckedPull(
+            [](uint32_t appId, std::string& outJson) -> StatsStore::LegacyPullStatus {
+                outJson.clear();
+                CloudStorage::InflightSyncScope guard;
+                if (!guard.entered) return StatsStore::LegacyPullStatus::Error;
+                uint32_t accountId = CloudIntercept::GetAccountId();
+                if (accountId == 0) return StatsStore::LegacyPullStatus::Error;
+                std::vector<uint8_t> data;
+                auto fetch = CloudStorage::FetchCloudMetadataStatus(
+                    accountId, appId, "stats.json", data);
+                if (fetch == CloudStorage::MetadataFetch::Error)
+                    return StatsStore::LegacyPullStatus::Error;
+                if (fetch == CloudStorage::MetadataFetch::Missing || data.empty())
+                    return StatsStore::LegacyPullStatus::Missing;
+                outJson.assign(reinterpret_cast<const char*>(data.data()), data.size());
+                return StatsStore::LegacyPullStatus::Found;
+            });
         // Conditional pull: uses lightweight metadata revision check on Drive so idle
         // polling skips full downloads when stats.json has not changed on any device.
         StatsStore::SetCloudConditionalPull(

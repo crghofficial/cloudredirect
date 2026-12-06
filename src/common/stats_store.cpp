@@ -46,6 +46,7 @@ static CloudPushAllFn g_cloudPushAll;
 // Reads a single legacy per-app stats blob, for one-time migration into the
 // consolidated account blob. May be null on platforms that never wrote per-app.
 static CloudPullLegacyFn g_cloudPullLegacy;
+static CloudPullLegacyCheckedFn g_cloudPullLegacyChecked;
 // Reads a single first-format playtime blob (Playtime/<appId>.bin) from the cloud.
 static CloudPullLegacyPlaytimeFn g_cloudPullLegacyPlaytime;
 
@@ -113,6 +114,11 @@ void SetCloudProvider(CloudPullAllFn pullAll, CloudPushAllFn pushAll,
     g_cloudPushAll = std::move(pushAll);
     g_cloudPullLegacy = std::move(pullLegacy);
     g_cloudPullLegacyPlaytime = std::move(pullLegacyPlaytime);
+}
+
+void SetCloudLegacyCheckedPull(CloudPullLegacyCheckedFn pullLegacyChecked) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_cloudPullLegacyChecked = std::move(pullLegacyChecked);
 }
 
 void SetCloudConditionalPull(CloudPullIfModifiedFn pullIfModified) {
@@ -747,6 +753,9 @@ void ResetForTesting() {
     g_accountBlobDirty = false;
     g_lastSeenAccountId = 0;
     g_diskAccountId = 0;
+    g_cloudPullLegacyChecked = nullptr;
+    g_cloudPullIfModified = nullptr;
+    g_seedDone.store(false, std::memory_order_release);
 }
 
 // Import native UserGameStats + schema blobs. Caller holds g_mutex.
@@ -1837,31 +1846,118 @@ void ResetStats(uint32_t appId) {
 }
 
 // Migrate legacy per-app blobs into the consolidated account blob.
+// Uses per-account/per-app completion markers so confirmed-absent apps are not
+// re-queried on every Steam launch, while transient API errors remain retryable.
 static void MigrateLegacyBlobs(const std::vector<uint32_t>& appIds) {
     CloudPullLegacyFn pullLegacy;
+    CloudPullLegacyCheckedFn pullLegacyChecked;
     std::vector<uint32_t> missing;
+    uint32_t accountId = 0;
+    std::string storageRoot;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        if (!g_cloudPullLegacy) return;
+        if (!g_cloudPullLegacy && !g_cloudPullLegacyChecked) return;
         pullLegacy = g_cloudPullLegacy;
+        pullLegacyChecked = g_cloudPullLegacyChecked;
+        accountId = g_diskAccountId;
+        storageRoot = g_storageRoot;
         for (uint32_t appId : appIds) {
             if (appId == 0) continue;
             if (g_cloudBlobByApp.find(appId) == g_cloudBlobByApp.end())
                 missing.push_back(appId);
         }
     }
+    if (missing.empty()) return;
+
+    bool useMarkers = !storageRoot.empty() && accountId != 0;
+    fs::path markerDir;
+    if (useMarkers) {
+        markerDir = FileUtil::Utf8ToPath(storageRoot) / ".legacy_blob_migrated_v1";
+        std::error_code ec;
+        fs::create_directories(markerDir, ec);
+        if (ec) {
+            LOG("[Stats] legacy blob marker dir unavailable (%s); continuing without markers",
+                ec.message().c_str());
+            useMarkers = false;
+        }
+    }
+
+    static constexpr int kFallbackMaxTries = 8;
+    size_t skippedByMarker = 0;
+    size_t queried = 0;
+    size_t transientErrors = 0;
     for (uint32_t appId : missing) {
-        std::string legacy = pullLegacy(appId);   // network, off-lock
-        if (legacy.empty()) continue;
+        fs::path mk;
+        int tries = 0;
+        if (useMarkers) {
+            mk = markerDir / (std::to_string(accountId) + "_" + std::to_string(appId));
+            std::ifstream mf(mk);
+            if (mf.good()) {
+                std::string s((std::istreambuf_iterator<char>(mf)),
+                              std::istreambuf_iterator<char>());
+                if (s == "done") {
+                    ++skippedByMarker;
+                    continue;
+                }
+                try { tries = std::stoi(s); } catch (...) {}
+            }
+        }
+
+        ++queried;
+        std::string legacy;
+        if (pullLegacyChecked) {
+            auto st = pullLegacyChecked(appId, legacy);   // network, off-lock
+            if (st == LegacyPullStatus::Error) {
+                ++transientErrors;
+                // Preserve retryability on API/network errors (e.g. HTTP 403/5xx).
+                continue;
+            }
+            if (st == LegacyPullStatus::Missing || legacy.empty()) {
+                if (useMarkers) std::ofstream(mk.string(), std::ios::trunc) << "done";
+                continue;
+            }
+        } else {
+            legacy = pullLegacy(appId);   // network, off-lock
+            if (legacy.empty()) {
+                if (useMarkers) {
+                    if (++tries >= kFallbackMaxTries)
+                        std::ofstream(mk.string(), std::ios::trunc) << "done";
+                    else
+                        std::ofstream(mk.string(), std::ios::trunc) << tries;
+                }
+                continue;
+            }
+        }
+
         AppStats parsed;
-        if (!ParseAppStatsJson(legacy, parsed)) continue;
-        std::lock_guard<std::mutex> lock(g_mutex);
-        // Re-check: another path may have populated it while we were off-lock.
-        if (g_cloudBlobByApp.find(appId) != g_cloudBlobByApp.end()) continue;
-        g_cloudBlobByApp[appId] = legacy;
-        g_accountBlobDirty = true;
-        LOG("[Stats] Migrated legacy per-app blob for app %u (forever=%u)",
-            appId, parsed.playtime.minutesForever);
+        if (!ParseAppStatsJson(legacy, parsed)) {
+            if (useMarkers) std::ofstream(mk.string(), std::ios::trunc) << "done";
+            continue;
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            // Re-check: another path may have populated it while we were off-lock.
+            if (g_cloudBlobByApp.find(appId) == g_cloudBlobByApp.end()) {
+                g_cloudBlobByApp[appId] = legacy;
+                g_cloudBlobMerged.erase(appId);
+                auto cacheIt = g_cache.find(appId);
+                if (cacheIt != g_cache.end()) {
+                    if (MergeCloudBlobLocked(appId, cacheIt->second, true)) {
+                        WriteAppStats(appId, cacheIt->second, false);
+                        if (MetadataSync::syncAchievements.load(std::memory_order_relaxed))
+                            ExportNativeStats(appId, cacheIt->second);
+                    }
+                }
+                g_accountBlobDirty = true;
+                LOG("[Stats] Migrated legacy per-app blob for app %u (forever=%u)",
+                    appId, parsed.playtime.minutesForever);
+            }
+        }
+        if (useMarkers) std::ofstream(mk.string(), std::ios::trunc) << "done";
+    }
+    if (queried > 0 || skippedByMarker > 0) {
+        LOG("[Stats] Legacy blob migration pass: queried=%zu, skipped_done=%zu, transient_errors=%zu",
+            queried, skippedByMarker, transientErrors);
     }
 }
 
@@ -2053,10 +2149,6 @@ void SeedApps(const std::vector<uint32_t>& appIds) {
     // One network read for the whole account, not one per app. GetOrCreate then
     // reads each app's entry from the cached blob (no further network).
     RefreshCloudBlobCache();
-    // Recover stats stranded under the old per-app cloud layout.
-    MigrateLegacyBlobs(appIds);
-    // Recover playtime from the very first 2.2.x per-app .bin format (local+cloud).
-    MigrateLegacyPlaytimeBins(appIds);
     for (uint32_t appId : appIds) {
         if (appId == 0) continue;
         GetOrCreate(appId);  // merges cached cloud blob + imports native + loads local
@@ -2072,14 +2164,23 @@ void SeedApps(const std::vector<uint32_t>& appIds) {
                 ExportNativeStats(appId, it->second);
         }
     }
-    // SeedApps also materializes imported native stats; flush the account blob
-    // once so newly-seeded local stats reach the cloud.
-    PushAccountBlobIfDirty();
-
-    // Signal waiters (HandleGetUserStats blocks until seed completes).
-    g_seedDone.store(true, std::memory_order_release);
+    // Release HandleGetUserStats waiters as soon as the consolidated account blob
+    // and local/native stats are materialized. Legacy per-app migration below runs
+    // in the background so slow/rate-limited legacy probes never stall Steam UI.
+    {
+        std::lock_guard<std::mutex> lock(g_seedMutex);
+        g_seedDone.store(true, std::memory_order_release);
+    }
     g_seedCv.notify_all();
-    LOG("[Stats] SeedApps complete (%zu app(s)); waiters released", appIds.size());
+    LOG("[Stats] SeedApps ready (%zu app(s)); waiters released", appIds.size());
+
+    // Recover stats stranded under the old per-app cloud layout.
+    MigrateLegacyBlobs(appIds);
+    // Recover playtime from the very first 2.2.x per-app .bin format (local+cloud).
+    MigrateLegacyPlaytimeBins(appIds);
+    // Flush account blob once so newly-seeded native or migrated stats reach the cloud.
+    PushAccountBlobIfDirty();
+    LOG("[Stats] SeedApps complete (%zu app(s))", appIds.size());
 }
 
 bool WaitForSeed(uint32_t timeoutMs) {

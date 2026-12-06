@@ -89,21 +89,130 @@ public sealed class OAuthService : IDisposable
     private string? _codeVerifier;    // PKCE code verifier
     private string? _currentProvider; // Track current provider for state validation
 
+    public static string DefaultGDriveClientId => GDriveClientId;
+
+    public static bool IsValidCustomGoogleClientId(string? clientId)
+    {
+        const string suffix = ".apps.googleusercontent.com";
+        if (string.IsNullOrEmpty(clientId)) return false;
+        if (clientId.Length <= suffix.Length || clientId.Length > 256) return false;
+        foreach (char c in clientId)
+        {
+            if (c <= 0x20 || c >= 0x7f) return false;
+        }
+        return clientId.EndsWith(suffix, StringComparison.Ordinal);
+    }
+
+    public static string ComputeGoogleClientHash(string clientId)
+    {
+        var digest = SHA1.HashData(Encoding.UTF8.GetBytes(clientId));
+        var sb = new StringBuilder(16);
+        for (int i = 0; i < 8 && i < digest.Length; i++)
+            sb.Append(digest[i].ToString("x2"));
+        return sb.ToString();
+    }
+
+    public static string MaskGoogleClientId(string clientId)
+    {
+        if (string.IsNullOrEmpty(clientId) || clientId.Length <= 16)
+            return "<custom>";
+        return $"{clientId[..8]}...{clientId[^6..]}";
+    }
+
+    public static string GetCustomGDriveTokenPath(string configDir, string clientId)
+    {
+        var hash8 = ComputeGoogleClientHash(clientId)[..8];
+        return Path.Combine(configDir, $"google_tokens_custom_{hash8}.json");
+    }
+
+    public static bool ParseGoogleOAuthJson(string rawJson, out string clientId, out string clientSecret, out string clientType)
+    {
+        clientId = "";
+        clientSecret = "";
+        clientType = "plain";
+        if (string.IsNullOrWhiteSpace(rawJson)) return false;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(rawJson);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return false;
+
+            JsonElement src = root;
+            if (root.TryGetProperty("installed", out var installed) && installed.ValueKind == JsonValueKind.Object)
+            {
+                src = installed;
+                clientType = "installed";
+            }
+            else if (root.TryGetProperty("web", out var web) && web.ValueKind == JsonValueKind.Object)
+            {
+                src = web;
+                clientType = "web";
+            }
+
+            if (!src.TryGetProperty("client_id", out var cidProp) || cidProp.ValueKind != JsonValueKind.String)
+                return false;
+            var cid = cidProp.GetString()?.Trim() ?? "";
+            if (!IsValidCustomGoogleClientId(cid)) return false;
+
+            var csec = "";
+            if (src.TryGetProperty("client_secret", out var csecProp) && csecProp.ValueKind == JsonValueKind.String)
+            {
+                csec = csecProp.GetString()?.Trim() ?? "";
+                foreach (char c in csec)
+                {
+                    if (c <= 0x20 || c >= 0x7f) return false;
+                }
+            }
+
+            clientId = cid;
+            clientSecret = csec;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     /// <summary>
     /// Run the full OAuth flow for the given provider.
     /// Opens the browser, waits for the callback, exchanges the code, and saves tokens.
     /// </summary>
-    /// <param name="provider">"gdrive" or "onedrive"</param>
-    /// <param name="tokenPath">Where to save the resulting tokens.json</param>
-    /// <param name="log">Progress callback</param>
-    /// <param name="cancel">Cancellation token</param>
-    /// <returns>True if tokens were obtained and saved successfully.</returns>
     public async Task<bool> AuthorizeAsync(
         string provider,
         string tokenPath,
         Action<string> log,
         CancellationToken cancel = default)
     {
+        var res = await AuthorizeInternalAsync(provider, tokenPath, null, null, log, cancel);
+        return res.Success;
+    }
+
+    /// <summary>
+    /// Run OAuth for a user-supplied custom Google Desktop OAuth client into an isolated token file,
+    /// then perform a read-only Google Drive API check to verify the API is enabled and whether an
+    /// existing CloudRedirect folder is visible to this OAuth client.
+    /// </summary>
+    public Task<CustomGDriveAuthOutcome> AuthorizeCustomGDriveAsync(
+        string clientId,
+        string clientSecret,
+        string tokenPath,
+        Action<string> log,
+        CancellationToken cancel = default)
+    {
+        return AuthorizeInternalAsync("gdrive", tokenPath, clientId.Trim(), clientSecret.Trim(), log, cancel);
+    }
+
+    private async Task<CustomGDriveAuthOutcome> AuthorizeInternalAsync(
+        string provider,
+        string tokenPath,
+        string? customClientId,
+        string? customClientSecret,
+        Action<string> log,
+        CancellationToken cancel)
+    {
+        bool isCustomGDrive = provider == "gdrive" && !string.IsNullOrEmpty(customClientId);
         // Track current provider for state validation
         _currentProvider = provider;
         
@@ -138,7 +247,7 @@ public sealed class OAuthService : IDisposable
                 _listener = null;
                 _cts.Dispose();
                 _cts = null;
-                return false;
+                return new CustomGDriveAuthOutcome(false, false, ex.Message);
             }
         }
         else
@@ -149,7 +258,9 @@ public sealed class OAuthService : IDisposable
                 port = FindAvailablePort();
                 redirectUri = $"http://localhost:{port}/callback";
 
-                log($"Starting OAuth flow for {provider}...");
+                log(isCustomGDrive
+                    ? "Starting custom Google OAuth flow..."
+                    : $"Starting OAuth flow for {provider}...");
                 log($"Listening on {redirectUri}");
 
                 _listener.Prefixes.Clear();
@@ -174,7 +285,7 @@ public sealed class OAuthService : IDisposable
                     _listener = null;
                     _cts.Dispose();
                     _cts = null;
-                    return false;
+                    return new CustomGDriveAuthOutcome(false, false, ex.Message);
                 }
             }
         }
@@ -188,10 +299,13 @@ public sealed class OAuthService : IDisposable
         _codeVerifier = GenerateRandomString(64);
         string codeChallenge = ComputeCodeChallenge(_codeVerifier);
 
+        string activeGDriveClientId = isCustomGDrive ? customClientId! : GDriveClientId;
+        string activeGDriveClientSecret = isCustomGDrive ? (customClientSecret ?? "") : GDriveClientSecret;
+
         // Build the authorization URL
         string authUrl = provider switch
         {
-            "gdrive" => BuildGDriveAuthUrl(redirectUriFinal, _oauthState, codeChallenge),
+            "gdrive" => BuildGDriveAuthUrl(activeGDriveClientId, redirectUriFinal, _oauthState, codeChallenge),
             "onedrive" => BuildOneDriveAuthUrl(redirectUriFinal, _oauthState, codeChallenge),
             _ => throw new ArgumentException($"Unknown provider: {provider}")
         };
@@ -218,12 +332,12 @@ public sealed class OAuthService : IDisposable
         catch (OperationCanceledException)
         {
             log("Authorization cancelled.");
-            return false;
+            return new CustomGDriveAuthOutcome(false, false, "Authorization cancelled.");
         }
         catch (Exception ex)
         {
             log($"ERROR: Callback failed: {ex.Message}");
-            return false;
+            return new CustomGDriveAuthOutcome(false, false, ex.Message);
         }
         finally
         {
@@ -233,7 +347,7 @@ public sealed class OAuthService : IDisposable
         if (string.IsNullOrEmpty(code))
         {
             log("ERROR: No authorization code received.");
-            return false;
+            return new CustomGDriveAuthOutcome(false, false, "No authorization code received.");
         }
 
         log("Authorization code received. Exchanging for tokens...");
@@ -244,7 +358,7 @@ public sealed class OAuthService : IDisposable
         {
             tokens = provider switch
             {
-                "gdrive" => await ExchangeGDriveCodeAsync(code, redirectUriFinal, _codeVerifier!, cancel),
+                "gdrive" => await ExchangeGDriveCodeAsync(activeGDriveClientId, activeGDriveClientSecret, code, redirectUriFinal, _codeVerifier!, cancel),
                 "onedrive" => await ExchangeOneDriveCodeAsync(code, redirectUriFinal, _codeVerifier!, log, cancel),
                 _ => null
             };
@@ -252,13 +366,30 @@ public sealed class OAuthService : IDisposable
         catch (Exception ex)
         {
             log($"ERROR: Token exchange failed: {ex.Message}");
-            return false;
+            return new CustomGDriveAuthOutcome(false, false, ex.Message);
         }
 
         if (tokens == null || string.IsNullOrEmpty(tokens.RefreshToken))
         {
-            log("ERROR: No refresh token received. The authorization may need to be revoked and re-done.");
-            return false;
+            const string msg = "No refresh token received. The authorization may need to be revoked and re-done.";
+            log($"ERROR: {msg}");
+            return new CustomGDriveAuthOutcome(false, false, msg);
+        }
+
+        bool cloudFolderFound = false;
+        if (isCustomGDrive)
+        {
+            log("Verifying Google Drive API access for custom OAuth client...");
+            var (apiOk, found, apiError) = await VerifyCustomGDriveAccessAsync(tokens.AccessToken, cancel);
+            if (!apiOk)
+            {
+                log($"ERROR: {apiError}");
+                return new CustomGDriveAuthOutcome(false, false, apiError);
+            }
+            cloudFolderFound = found;
+            log(found
+                ? "Google Drive API verified (existing CloudRedirect folder found)."
+                : "Google Drive API verified (no existing CloudRedirect folder visible to this OAuth client).");
         }
 
         // Save tokens in the format the DLL expects (DPAPI-encrypted)
@@ -266,14 +397,18 @@ public sealed class OAuthService : IDisposable
         {
             long expiresAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + tokens.ExpiresIn;
 
-            var tokenObj = new
+            var tokenDict = new Dictionary<string, object>
             {
-                access_token = tokens.AccessToken,
-                refresh_token = tokens.RefreshToken,
-                expires_at = expiresAt
+                ["access_token"] = tokens.AccessToken,
+                ["refresh_token"] = tokens.RefreshToken,
+                ["expires_at"] = expiresAt
             };
+            if (isCustomGDrive)
+            {
+                tokenDict["oauth_client_hash"] = ComputeGoogleClientHash(activeGDriveClientId);
+            }
 
-            string json = JsonSerializer.Serialize(tokenObj, new JsonSerializerOptions
+            string json = JsonSerializer.Serialize(tokenDict, new JsonSerializerOptions
             {
                 WriteIndented = true
             });
@@ -282,20 +417,59 @@ public sealed class OAuthService : IDisposable
             log($"Tokens saved to: {tokenPath}");
             log($"Access token expires in {tokens.ExpiresIn}s (the DLL will auto-refresh).");
             log("Authentication successful!");
-            return true;
+            return new CustomGDriveAuthOutcome(true, cloudFolderFound, "");
         }
         catch (Exception ex)
         {
             log($"ERROR: Failed to save tokens: {ex.Message}");
-            return false;
+            return new CustomGDriveAuthOutcome(false, false, ex.Message);
+        }
+    }
+
+    private async Task<(bool Ok, bool FolderFound, string Error)> VerifyCustomGDriveAccessAsync(
+        string accessToken, CancellationToken cancel)
+    {
+        try
+        {
+            const string q = "name='CloudRedirect' and mimeType='application/vnd.google-apps.folder' and trashed=false and 'root' in parents";
+            var url = $"https://www.googleapis.com/drive/v3/files?q={Uri.EscapeDataString(q)}&fields=files(id)&pageSize=1";
+            using var req = new HttpRequestMessage(HttpMethod.Get, url);
+            req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", accessToken);
+            using var resp = await _http.SendAsync(req, cancel);
+            var body = await resp.Content.ReadAsStringAsync(cancel);
+            if (!resp.IsSuccessStatusCode)
+            {
+                string detail = "";
+                try
+                {
+                    using var errDoc = JsonDocument.Parse(body);
+                    if (errDoc.RootElement.TryGetProperty("error", out var errObj) &&
+                        errObj.TryGetProperty("message", out var msgProp))
+                        detail = msgProp.GetString() ?? "";
+                }
+                catch { }
+                var msg = $"Google Drive API check failed (HTTP {(int)resp.StatusCode}). Make sure Google Drive API is enabled in your Google Cloud project. Existing sign-in was kept unchanged.";
+                if (!string.IsNullOrEmpty(detail)) msg += $" ({detail[..Math.Min(detail.Length, 120)]})";
+                return (false, false, msg);
+            }
+
+            using var doc = JsonDocument.Parse(body);
+            bool found = doc.RootElement.TryGetProperty("files", out var files) &&
+                         files.ValueKind == JsonValueKind.Array &&
+                         files.GetArrayLength() > 0;
+            return (true, found, "");
+        }
+        catch (Exception ex)
+        {
+            return (false, false, $"Google Drive API check failed: {ex.Message}");
         }
     }
 
     /// <summary>
-    /// Check if a token file exists and contains a refresh token.
+    /// Check if a token file exists and contains a refresh token matching the expected OAuth client.
     /// Returns a status string for display.
     /// </summary>
-    public static TokenStatus CheckTokenStatus(string tokenPath)
+    public static TokenStatus CheckTokenStatus(string tokenPath, bool expectCustom = false, string? expectedClientHash = null)
     {
         if (string.IsNullOrEmpty(tokenPath) || !File.Exists(tokenPath))
             return new TokenStatus(false, "No token file found");
@@ -315,7 +489,25 @@ public sealed class OAuthService : IDisposable
             if (!hasRefresh)
                 return new TokenStatus(false, "Token file exists but missing refresh token");
 
-            return new TokenStatus(true, S.Get("OAuth_Authenticated"));
+            string? tokHash = root.TryGetProperty("oauth_client_hash", out var hProp) &&
+                              hProp.ValueKind == JsonValueKind.String
+                ? hProp.GetString()
+                : null;
+            if (expectCustom)
+            {
+                if (string.IsNullOrEmpty(tokHash) || tokHash != expectedClientHash)
+                    return new TokenStatus(false, "Token does not match the active custom OAuth client");
+            }
+            else if (!string.IsNullOrEmpty(expectedClientHash) &&
+                     !string.IsNullOrEmpty(tokHash) &&
+                     tokHash != expectedClientHash)
+            {
+                return new TokenStatus(false, "Token belongs to a custom OAuth client");
+            }
+
+            return new TokenStatus(true, expectCustom
+                ? $"{S.Get("OAuth_Authenticated")} (Custom OAuth)"
+                : S.Get("OAuth_Authenticated"));
         }
         catch (Exception ex)
         {
@@ -325,10 +517,10 @@ public sealed class OAuthService : IDisposable
 
     // --- private helpers ---
 
-    private static string BuildGDriveAuthUrl(string redirectUri, string state, string codeChallenge)
+    private static string BuildGDriveAuthUrl(string clientId, string redirectUri, string state, string codeChallenge)
     {
         return $"{GDriveAuthUrl}" +
-               $"?client_id={Uri.EscapeDataString(GDriveClientId)}" +
+               $"?client_id={Uri.EscapeDataString(clientId)}" +
                $"&redirect_uri={Uri.EscapeDataString(redirectUri)}" +
                $"&response_type=code" +
                $"&scope={Uri.EscapeDataString(GDriveScope)}" +
@@ -416,23 +608,39 @@ public sealed class OAuthService : IDisposable
     }
 
     private async Task<TokenResult?> ExchangeGDriveCodeAsync(
+        string clientId, string clientSecret,
         string code, string redirectUri, string codeVerifier, CancellationToken cancel)
     {
-        var body = new FormUrlEncodedContent(new Dictionary<string, string>
+        var fields = new Dictionary<string, string>
         {
             ["code"] = code,
-            ["client_id"] = GDriveClientId,
-            ["client_secret"] = GDriveClientSecret,
+            ["client_id"] = clientId,
             ["redirect_uri"] = redirectUri,
             ["grant_type"] = "authorization_code",
             ["code_verifier"] = codeVerifier
-        });
+        };
+        if (!string.IsNullOrEmpty(clientSecret))
+            fields["client_secret"] = clientSecret;
+
+        var body = new FormUrlEncodedContent(fields);
 
         var resp = await _http.PostAsync(GDriveTokenUrl, body, cancel);
         var json = await resp.Content.ReadAsStringAsync(cancel);
 
         if (!resp.IsSuccessStatusCode)
-            throw new Exception($"Token exchange failed (HTTP {(int)resp.StatusCode}): {json}");
+        {
+            string errCode = "";
+            try
+            {
+                using var doc = JsonDocument.Parse(json);
+                if (doc.RootElement.TryGetProperty("error", out var ep))
+                    errCode = ep.GetString() ?? "";
+            }
+            catch { }
+            throw new Exception(string.IsNullOrEmpty(errCode)
+                ? $"Token exchange failed (HTTP {(int)resp.StatusCode})"
+                : $"Token exchange failed (HTTP {(int)resp.StatusCode}: {errCode})");
+        }
 
         return ParseTokenResponse(json);
     }
@@ -532,6 +740,8 @@ public sealed class OAuthService : IDisposable
 }
 
 public record TokenStatus(bool IsAuthenticated, string Message);
+
+public record CustomGDriveAuthOutcome(bool Success, bool CloudFolderFound, string ErrorMessage);
 
 public record TokenResult
 {

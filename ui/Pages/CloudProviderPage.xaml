@@ -334,6 +334,66 @@
                                Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
                 </Grid>
             </StackPanel>
+
+            <!-- Optional custom Google OAuth settings (collapsed by default, matches existing controls) -->
+            <Expander x:Name="GDriveAdvancedExpander"
+                      Header="Advanced Settings"
+                      IsExpanded="False"
+                      Visibility="Collapsed"
+                      Margin="0,0,0,24">
+                <StackPanel Margin="0,12,0,4">
+                    <TextBlock x:Name="GDriveOAuthModeText"
+                               Text="OAuth Client: Default (built-in)"
+                               FontWeight="SemiBold"
+                               Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                               Margin="0,0,0,6" />
+                    <TextBlock Text="Optional: use your own Google Cloud Desktop OAuth client. Because Google Drive's drive.file scope isolates files per OAuth app, saves created with the default app will not be visible to a custom client. Your existing sign-in stays untouched until custom sign-in succeeds."
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                               TextWrapping="Wrap"
+                               Margin="0,0,0,12" />
+
+                    <ui:Button x:Name="GDriveImportJsonButton"
+                               Content="Import Google OAuth JSON..."
+                               Click="GDriveImportJson_Click"
+                               Margin="0,0,0,12" />
+
+                    <TextBlock Text="OAuth Client ID"
+                               Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                               Margin="0,0,0,4" />
+                    <ui:TextBox x:Name="GDriveClientIdBox"
+                                PlaceholderText="1234567890-xxxx.apps.googleusercontent.com"
+                                Margin="0,0,0,12" />
+
+                    <TextBlock Text="OAuth Client Secret"
+                               Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                               Margin="0,0,0,4" />
+                    <PasswordBox x:Name="GDriveClientSecretBox"
+                                 Margin="0,0,0,4" />
+                    <TextBlock x:Name="GDriveSecretHintText"
+                               Text=""
+                               FontSize="11"
+                               Foreground="{DynamicResource TextFillColorTertiaryBrush}"
+                               Visibility="Collapsed"
+                               Margin="0,0,0,12" />
+
+                    <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                        <ui:Button x:Name="GDriveCustomSignInButton"
+                                   Content="Sign in with Custom OAuth"
+                                   Appearance="Primary"
+                                   Click="GDriveCustomSignIn_Click"
+                                   Margin="0,0,8,0" />
+                        <ui:Button x:Name="GDriveUseDefaultButton"
+                                   Content="Use Default OAuth"
+                                   Click="GDriveUseDefault_Click"
+                                   Visibility="Collapsed"
+                                   Margin="0,0,8,0" />
+                        <ui:Button x:Name="GDriveClearCustomButton"
+                                   Content="Clear Custom Credentials"
+                                   Click="GDriveClearCustom_Click"
+                                   Visibility="Collapsed" />
+                    </StackPanel>
+                </StackPanel>
+            </Expander>
         </StackPanel>
     </ScrollViewer>
 </Page>

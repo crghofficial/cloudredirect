@@ -22,6 +22,8 @@ public partial class CloudProviderPage : Page
     private const int InFlightMaxMb = 64;
     // Suppresses the slider ValueChanged handler during programmatic load.
     private bool _inFlightLoading;
+    // Active Google Drive OAuth mode ("default" or "custom").
+    private string _gdriveOAuthMode = "default";
 
     public CloudProviderPage()
     {
@@ -72,7 +74,32 @@ public partial class CloudProviderPage : Page
                 }
 
                 Services.TokenStatus? tokenStatus = null;
-                if (config?.TokenPath != null && config.Provider is not "r2" and not "s3")
+                var gdriveOAuthMode = ReadGDriveOAuthMode();
+                if (config?.Provider == "gdrive")
+                {
+                    if (gdriveOAuthMode == "custom")
+                    {
+                        if (TryReadGDriveCustomCredentials(out var cid, out _))
+                        {
+                            var customPath = Services.OAuthService.GetCustomGDriveTokenPath(
+                                Services.SteamDetector.GetConfigDir(), cid);
+                            pathOverride = customPath;
+                            tokenStatus = Services.OAuthService.CheckTokenStatus(
+                                customPath, true, Services.OAuthService.ComputeGoogleClientHash(cid));
+                        }
+                        else
+                        {
+                            tokenStatus = new Services.TokenStatus(false, "Custom OAuth credentials missing or invalid");
+                        }
+                    }
+                    else if (config.TokenPath != null)
+                    {
+                        tokenStatus = Services.OAuthService.CheckTokenStatus(
+                            config.TokenPath, false,
+                            Services.OAuthService.ComputeGoogleClientHash(Services.OAuthService.DefaultGDriveClientId));
+                    }
+                }
+                else if (config?.TokenPath != null && config.Provider is not "r2" and not "s3")
                     tokenStatus = Services.OAuthService.CheckTokenStatus(config.TokenPath);
 
                 return new LoadedConfigSnapshot(config, defaultLocal, pathOverride, tokenStatus, ReadUploadInFlightMb());
@@ -92,6 +119,7 @@ public partial class CloudProviderPage : Page
 
     private void ApplyLoadedSnapshot(LoadedConfigSnapshot snap)
     {
+        _gdriveOAuthMode = ReadGDriveOAuthMode();
         ApplyUploadInFlight(snap.UploadInFlightMb);
 
         if (snap.Config == null)
@@ -151,9 +179,15 @@ public partial class CloudProviderPage : Page
             var tag = item.Tag as string;
             if (tag == "gdrive")
             {
-                TokenPathBox.Text = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                    "CloudRedirect", "google_tokens.json");
+                if (_gdriveOAuthMode == "custom" && TryReadGDriveCustomCredentials(out var customCid, out _))
+                {
+                    TokenPathBox.Text = Services.OAuthService.GetCustomGDriveTokenPath(
+                        Services.SteamDetector.GetConfigDir(), customCid);
+                }
+                else
+                {
+                    TokenPathBox.Text = GetDefaultGDriveTokenPath();
+                }
             }
             else if (tag == "onedrive")
             {
@@ -216,8 +250,13 @@ public partial class CloudProviderPage : Page
 
         // R2 uses static credentials (no OAuth sign-in flow).
         SignInButton.Visibility = needsOAuth ? Visibility.Visible : Visibility.Collapsed;
-        // Upload in-flight cap is a Google Drive-only throttle.
+        // Upload in-flight cap and Advanced OAuth settings are Google Drive-only.
         UploadInFlightSection.Visibility = tag == "gdrive" ? Visibility.Visible : Visibility.Collapsed;
+        GDriveAdvancedExpander.Visibility = tag == "gdrive" ? Visibility.Visible : Visibility.Collapsed;
+        if (tag == "gdrive")
+        {
+            RefreshGDriveAdvancedUi();
+        }
         // R2 credential entry panel.
         R2CredentialsPanel.Visibility = isR2 ? Visibility.Visible : Visibility.Collapsed;
         // S3-compatible credential entry panel.
@@ -344,11 +383,32 @@ public partial class CloudProviderPage : Page
 
         try
         {
-            bool success = await _oauth.AuthorizeAsync(
-                provider,
-                tokenPath,
-                msg => Dispatcher.BeginInvoke(() => AppendLog(msg)),
-                _authCts.Token);
+            bool success;
+            if (provider == "gdrive" && _gdriveOAuthMode == "custom")
+            {
+                if (!TryReadGDriveCustomCredentials(out var activeCid, out var activeSec) ||
+                    string.IsNullOrEmpty(activeSec))
+                {
+                    AppendLog("ERROR: Custom Google OAuth credentials are missing or invalid. Configure them in Advanced Settings or switch back to Default OAuth.");
+                    return;
+                }
+                var customPath = Services.OAuthService.GetCustomGDriveTokenPath(
+                    Services.SteamDetector.GetConfigDir(), activeCid);
+                var outcome = await _oauth.AuthorizeCustomGDriveAsync(
+                    activeCid, activeSec, customPath,
+                    msg => Dispatcher.BeginInvoke(() => AppendLog(msg)),
+                    _authCts.Token);
+                success = outcome.Success;
+                if (success) TokenPathBox.Text = customPath;
+            }
+            else
+            {
+                success = await _oauth.AuthorizeAsync(
+                    provider,
+                    tokenPath,
+                    msg => Dispatcher.BeginInvoke(() => AppendLog(msg)),
+                    _authCts.Token);
+            }
 
             if (success)
             {
@@ -546,7 +606,35 @@ public partial class CloudProviderPage : Page
         }
 
         // preCheckedStatus avoids sync DPAPI/file I/O on Loaded; user-gesture callers accept sync cost.
-        var status = preCheckedStatus ?? Services.OAuthService.CheckTokenStatus(tokenPath);
+        Services.TokenStatus status;
+        if (preCheckedStatus != null)
+        {
+            status = preCheckedStatus;
+        }
+        else if (tag == "gdrive" && _gdriveOAuthMode == "custom")
+        {
+            if (TryReadGDriveCustomCredentials(out var cid, out _))
+            {
+                var customPath = Services.OAuthService.GetCustomGDriveTokenPath(
+                    Services.SteamDetector.GetConfigDir(), cid);
+                status = Services.OAuthService.CheckTokenStatus(
+                    customPath, true, Services.OAuthService.ComputeGoogleClientHash(cid));
+            }
+            else
+            {
+                status = new Services.TokenStatus(false, "Custom OAuth credentials missing or invalid");
+            }
+        }
+        else if (tag == "gdrive")
+        {
+            status = Services.OAuthService.CheckTokenStatus(
+                tokenPath, false,
+                Services.OAuthService.ComputeGoogleClientHash(Services.OAuthService.DefaultGDriveClientId));
+        }
+        else
+        {
+            status = Services.OAuthService.CheckTokenStatus(tokenPath);
+        }
         AuthStatus.Text = status.Message;
         AuthIcon.Symbol = status.IsAuthenticated
             ? Wpf.Ui.Controls.SymbolRegular.ShieldCheckmark24
@@ -872,6 +960,262 @@ public partial class CloudProviderPage : Page
         Services.ConfigHelper.SaveConfig(Services.SteamDetector.GetConfigFilePath(),
             new[] { "upload_inflight_mb" },
             writer => writer.WriteNumber("upload_inflight_mb", mb));
+    }
+
+    // ── Optional custom Google OAuth (Advanced Settings) ─────────────────────
+
+    private static string GetGDriveOAuthClientPath()
+        => Path.Combine(Services.SteamDetector.GetConfigDir(), "gdrive_oauth_client.json");
+
+    private static string GetDefaultGDriveTokenPath()
+        => Path.Combine(Services.SteamDetector.GetConfigDir(), "google_tokens.json");
+
+    private static string ReadGDriveOAuthMode()
+    {
+        try
+        {
+            var path = Services.SteamDetector.GetConfigFilePath();
+            if (!File.Exists(path)) return "default";
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            if (doc.RootElement.TryGetProperty("gdrive_oauth_mode", out var p) &&
+                p.ValueKind == JsonValueKind.String &&
+                p.GetString() == "custom")
+            {
+                return "custom";
+            }
+        }
+        catch { }
+        return "default";
+    }
+
+    private static void SaveGDriveOAuthMode(string mode)
+    {
+        Services.ConfigHelper.SaveConfig(Services.SteamDetector.GetConfigFilePath(),
+            new[] { "gdrive_oauth_mode" },
+            writer =>
+            {
+                if (mode == "custom")
+                    writer.WriteString("gdrive_oauth_mode", "custom");
+            });
+    }
+
+    private static bool TryReadGDriveCustomCredentials(out string clientId, out string clientSecret)
+    {
+        clientId = "";
+        clientSecret = "";
+        var path = GetGDriveOAuthClientPath();
+        if (!File.Exists(path)) return false;
+        var json = Services.TokenFile.ReadJson(path);
+        if (string.IsNullOrEmpty(json)) return false;
+        return Services.OAuthService.ParseGoogleOAuthJson(json, out clientId, out clientSecret, out _);
+    }
+
+    private static void WriteGDriveCustomCredentials(string clientId, string clientSecret)
+    {
+        var obj = new Dictionary<string, string> { ["client_id"] = clientId };
+        if (!string.IsNullOrEmpty(clientSecret)) obj["client_secret"] = clientSecret;
+        var json = JsonSerializer.Serialize(obj, new JsonSerializerOptions { WriteIndented = true });
+        Services.TokenFile.WriteJson(GetGDriveOAuthClientPath(), json);
+    }
+
+    private void RefreshGDriveAdvancedUi()
+    {
+        bool hasCreds = TryReadGDriveCustomCredentials(out var cid, out var csec);
+        bool customActive = _gdriveOAuthMode == "custom" && hasCreds;
+
+        GDriveOAuthModeText.Text = customActive
+            ? $"OAuth Client: Custom ({Services.OAuthService.MaskGoogleClientId(cid)})"
+            : "OAuth Client: Default (built-in)";
+
+        if (string.IsNullOrWhiteSpace(GDriveClientIdBox.Text) && hasCreds)
+            GDriveClientIdBox.Text = cid;
+
+        bool hasSecret = hasCreds && !string.IsNullOrEmpty(csec);
+        GDriveSecretHintText.Text = hasSecret
+            ? "A client secret is already saved (leave blank to keep existing)."
+            : "";
+        GDriveSecretHintText.Visibility = hasSecret ? Visibility.Visible : Visibility.Collapsed;
+
+        GDriveUseDefaultButton.Visibility = customActive ? Visibility.Visible : Visibility.Collapsed;
+        GDriveClearCustomButton.Visibility = (hasCreds && !customActive) ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void GDriveImportJson_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = "Import Google OAuth Client JSON",
+            Filter = "JSON files (*.json)|*.json|All files (*.*)|*.*",
+            CheckFileExists = true
+        };
+        if (dialog.ShowDialog() != true) return;
+
+        try
+        {
+            var raw = File.ReadAllText(dialog.FileName);
+            if (!Services.OAuthService.ParseGoogleOAuthJson(raw, out var cid, out var csec, out var clientType))
+            {
+                _ = Services.Dialog.ShowWarningAsync("Invalid OAuth JSON",
+                    "The selected file does not contain a valid Google OAuth client_id (*.apps.googleusercontent.com).");
+                return;
+            }
+            GDriveClientIdBox.Text = cid;
+            GDriveClientSecretBox.Password = csec;
+            LogBorder.Visibility = Visibility.Visible;
+            AppendLog(clientType == "web"
+                ? "Imported credentials from a Web OAuth JSON. A Desktop app OAuth client is recommended."
+                : "Imported Google OAuth credentials. Click 'Sign in with Custom OAuth' to verify and activate.");
+        }
+        catch (Exception ex)
+        {
+            _ = Services.Dialog.ShowErrorAsync(S.Get("Common_Error"), ex.Message);
+        }
+    }
+
+    private async void GDriveCustomSignIn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isAuthenticating) return;
+
+        var cid = GDriveClientIdBox.Text?.Trim() ?? "";
+        var csec = GDriveClientSecretBox.Password?.Trim() ?? "";
+        if (!Services.OAuthService.IsValidCustomGoogleClientId(cid))
+        {
+            await Services.Dialog.ShowWarningAsync("Invalid OAuth Client ID",
+                "Enter a valid Google OAuth Client ID ending in .apps.googleusercontent.com (without spaces).");
+            return;
+        }
+        if (string.IsNullOrEmpty(csec) && TryReadGDriveCustomCredentials(out var existingCid, out var existingSec) &&
+            existingCid == cid)
+        {
+            csec = existingSec;
+        }
+        if (string.IsNullOrEmpty(csec))
+        {
+            await Services.Dialog.ShowWarningAsync("Missing OAuth Client Secret",
+                "Enter the OAuth Client Secret for your Google Desktop OAuth client (or import the JSON downloaded from Google Cloud Console).");
+            return;
+        }
+
+        var configDir = Services.SteamDetector.GetConfigDir();
+        var customTokenPath = Services.OAuthService.GetCustomGDriveTokenPath(configDir, cid);
+        bool hadDefaultAuth = Services.OAuthService.CheckTokenStatus(
+            GetDefaultGDriveTokenPath(), false,
+            Services.OAuthService.ComputeGoogleClientHash(Services.OAuthService.DefaultGDriveClientId)).IsAuthenticated;
+        bool hadOtherCustomAuth = _gdriveOAuthMode == "custom" &&
+            TryReadGDriveCustomCredentials(out var prevCid, out _) &&
+            prevCid != cid;
+        bool hadExistingAuth = hadDefaultAuth || hadOtherCustomAuth;
+
+        _isAuthenticating = true;
+        _authCts = new CancellationTokenSource();
+        _oauth = new Services.OAuthService();
+        SignInButton.IsEnabled = false;
+        GDriveCustomSignInButton.IsEnabled = false;
+        CancelAuthButton.Visibility = Visibility.Visible;
+        ProviderCombo.IsEnabled = false;
+        LogBorder.Visibility = Visibility.Visible;
+        _logBuffer.Clear();
+        LogOutput.Text = "";
+
+        try
+        {
+            var outcome = await _oauth.AuthorizeCustomGDriveAsync(
+                cid, csec, customTokenPath,
+                msg => Dispatcher.BeginInvoke(() => AppendLog(msg)),
+                _authCts.Token);
+
+            if (!outcome.Success)
+            {
+                AppendLog("Custom OAuth sign-in did not complete. Existing sign-in was kept unchanged.");
+                return;
+            }
+
+            if (!outcome.CloudFolderFound && hadExistingAuth)
+            {
+                bool confirmed = await Services.Dialog.ConfirmAsync(
+                    "No Existing CloudRedirect Folder Visible",
+                    "Your custom Google OAuth client signed in, but it cannot see an existing 'CloudRedirect' folder on Google Drive.\n\n" +
+                    "Because Google Drive's drive.file scope isolates files per OAuth app, saves created with the default app (or another OAuth client) are not visible to this new project.\n\n" +
+                    "Continuing will start a separate CloudRedirect folder for this OAuth client on next Steam launch. Your existing default sign-in and previous saves will NOT be deleted or modified, and you can switch back to Default OAuth at any time.\n\n" +
+                    "Switch to this custom Google OAuth client?");
+                if (!confirmed)
+                {
+                    if (_gdriveOAuthMode != "custom" || !TryReadGDriveCustomCredentials(out var curCid, out _) || curCid != cid)
+                    {
+                        try { File.Delete(customTokenPath); } catch { }
+                    }
+                    AppendLog("Cancelled. Existing Google Drive sign-in was kept unchanged.");
+                    return;
+                }
+            }
+
+            // Verified (and confirmed if needed): persist custom credentials and activate custom mode.
+            WriteGDriveCustomCredentials(cid, csec);
+            _gdriveOAuthMode = "custom";
+            SaveGDriveOAuthMode("custom");
+            TokenPathBox.Text = customTokenPath;
+            await SaveConfigSilent();
+            GDriveClientSecretBox.Password = "";
+            AppendLog("Custom Google OAuth activated. Changes take effect on next Steam launch.");
+        }
+        catch (OperationCanceledException)
+        {
+            AppendLog("Custom OAuth authentication cancelled. Existing sign-in was kept unchanged.");
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"ERROR: {ex.Message}");
+        }
+        finally
+        {
+            _oauth?.Dispose();
+            _oauth = null;
+            _authCts?.Dispose();
+            _authCts = null;
+            _isAuthenticating = false;
+
+            SignInButton.IsEnabled = true;
+            GDriveCustomSignInButton.IsEnabled = true;
+            CancelAuthButton.Visibility = Visibility.Collapsed;
+            ProviderCombo.IsEnabled = true;
+
+            RefreshGDriveAdvancedUi();
+            UpdateAuthStatus();
+        }
+    }
+
+    private async void GDriveUseDefault_Click(object sender, RoutedEventArgs e)
+    {
+        _gdriveOAuthMode = "default";
+        SaveGDriveOAuthMode("default");
+        TokenPathBox.Text = GetDefaultGDriveTokenPath();
+        await SaveConfigSilent();
+        RefreshGDriveAdvancedUi();
+        UpdateAuthStatus();
+        LogBorder.Visibility = Visibility.Visible;
+        AppendLog("Switched back to default Google OAuth. Existing default sign-in restored.");
+    }
+
+    private async void GDriveClearCustom_Click(object sender, RoutedEventArgs e)
+    {
+        if (_gdriveOAuthMode == "custom")
+        {
+            _gdriveOAuthMode = "default";
+            SaveGDriveOAuthMode("default");
+            TokenPathBox.Text = GetDefaultGDriveTokenPath();
+            await SaveConfigSilent();
+        }
+        if (TryReadGDriveCustomCredentials(out var cid, out _))
+        {
+            try { File.Delete(Services.OAuthService.GetCustomGDriveTokenPath(Services.SteamDetector.GetConfigDir(), cid)); } catch { }
+        }
+        try { File.Delete(GetGDriveOAuthClientPath()); } catch { }
+        GDriveClientIdBox.Text = "";
+        GDriveClientSecretBox.Password = "";
+        RefreshGDriveAdvancedUi();
+        UpdateAuthStatus();
+        LogBorder.Visibility = Visibility.Visible;
+        AppendLog("Custom Google OAuth credentials cleared.");
     }
 
     private void AppendLog(string message)

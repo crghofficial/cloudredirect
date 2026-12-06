@@ -4,6 +4,7 @@
 #include "json.h"
 #include "log.h"
 
+#include <algorithm>
 #include <charconv>
 #include <ctime>
 #include <thread>
@@ -49,23 +50,98 @@ bool CloudProviderBase::ParsePath(const std::string& path,
     return true;
 }
 
-// ── ThrottleApiCall ────────────────────────────────────────────────────────
+// ── ThrottleApiCall & shared rate-limit cooldown ───────────────────────────
+
+static uint64_t SteadyNowMs() {
+    using namespace std::chrono;
+    return (uint64_t)duration_cast<milliseconds>(
+        steady_clock::now().time_since_epoch()).count();
+}
+
+bool CloudProviderBase::IsTransientError(int status, const std::string& /*body*/) const {
+    return status == 0 || status == 500 || status == 502 || status == 503 || status == 504;
+}
+
+std::string CloudProviderBase::DescribeError(int /*status*/, const std::string& /*body*/) const {
+    return {};
+}
+
+int CloudProviderBase::ParseRetryAfterMs(const HttpResp& resp) const {
+    auto it = resp.headers.find("retry-after");
+    if (it == resp.headers.end() || it->second.empty()) return 0;
+    const std::string& val = it->second;
+    size_t start = val.find_first_not_of(" \t");
+    if (start == std::string::npos) return 0;
+    int secs = 0;
+    auto res = std::from_chars(val.data() + start, val.data() + val.size(), secs);
+    if (res.ec != std::errc{} || secs <= 0) return 0;
+    if (secs > 60) secs = 60;
+    return secs * 1000;
+}
+
+int CloudProviderBase::ComputeBackoffMs(int attempt, const HttpResp* resp) const {
+    int base = m_backoffBaseMs.load(std::memory_order_relaxed);
+    if (base <= 0) return 0;
+    static thread_local std::mt19937 rng{std::random_device{}()};
+    int shift = (attempt > 0) ? (std::min)(attempt - 1, 5) : 0;
+    int baseMs = (std::min)(base * (1 << shift), 30000);
+    int jitter = (baseMs >= 2)
+        ? std::uniform_int_distribution<int>(0, baseMs / 2)(rng)
+        : 0;
+    int delayMs = (std::min)(baseMs + jitter, 30000);
+    if (resp) {
+        int retryAfterMs = ParseRetryAfterMs(*resp);
+        if (retryAfterMs > delayMs) delayMs = retryAfterMs;
+    }
+    return delayMs;
+}
+
+void CloudProviderBase::RecordRateLimit(const HttpResp& resp) {
+    g_rateLimitHits.fetch_add(1, std::memory_order_relaxed);
+    int consecutive = m_consecutiveRateLimits.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (consecutive > 5) consecutive = 5;
+    int cooldownMs = ComputeBackoffMs(consecutive, &resp);
+    if (cooldownMs <= 0) return;
+
+    uint64_t target = SteadyNowMs() + (uint64_t)cooldownMs;
+    uint64_t cur = m_cooldownUntilTick.load(std::memory_order_acquire);
+    while (target > cur &&
+           !m_cooldownUntilTick.compare_exchange_weak(
+               cur, target, std::memory_order_acq_rel, std::memory_order_acquire)) {
+    }
+}
+
+void CloudProviderBase::RecordApiSuccess() {
+    m_consecutiveRateLimits.store(0, std::memory_order_relaxed);
+}
+
+void CloudProviderBase::SleepBackoffMs(int delayMs) const {
+    if (delayMs <= 0) return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+}
 
 void CloudProviderBase::ThrottleApiCall() {
-    using namespace std::chrono;
+    int overrideMs = m_minSpacingOverrideMs.load(std::memory_order_relaxed);
+    uint64_t spacingMs = (uint64_t)(overrideMs >= 0 ? overrideMs : MinApiSpacingMs());
+
     uint64_t desired, last;
     do {
         last = m_lastApiCallTick.load(std::memory_order_acquire);
-        uint64_t now = (uint64_t)duration_cast<milliseconds>(
-            steady_clock::now().time_since_epoch()).count();
-        // 60ms min spacing (~16 req/s); headroom over Google's ~10 req/s soft limit.
-        desired = (last != 0 && now < last + 60) ? last + 60 : now;
+        uint64_t now = SteadyNowMs();
+        uint64_t cooldown = m_cooldownUntilTick.load(std::memory_order_acquire);
+        uint64_t earliest = (now < cooldown) ? cooldown : now;
+        if (spacingMs > 0 && last != 0 && earliest < last + spacingMs) {
+            desired = last + spacingMs;
+        } else {
+            desired = earliest;
+        }
     } while (!m_lastApiCallTick.compare_exchange_weak(last, desired,
                 std::memory_order_acq_rel, std::memory_order_acquire));
-    uint64_t now = (uint64_t)duration_cast<milliseconds>(
-        steady_clock::now().time_since_epoch()).count();
-    if (now < desired)
-        std::this_thread::sleep_for(milliseconds(desired - now));
+
+    uint64_t now = SteadyNowMs();
+    if (now < desired) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(desired - now));
+    }
 }
 
 // ── Token lifecycle ────────────────────────────────────────────────────────
@@ -231,20 +307,19 @@ HttpResp CloudProviderBase::ApiGet(const std::string& path) {
 HttpResp CloudProviderBase::ApiRequest(const char* method, const std::string& path,
                                         const std::string& body,
                                         const std::string& contentType) {
-    // Exponential backoff with jitter: base 1s, factor 2x, up to 5 attempts.
-    // Retries on rate-limit (429 / 403+rateLimitExceeded) AND timeout (HTTP 0).
+    // Exponential backoff with jitter and provider-wide cooldown coordination.
+    // Retries on rate-limit (429 / 403 rate-limit reason) and transient network/5xx errors.
     static constexpr int kMaxAttempts = 5;
-    static thread_local std::mt19937 rng{std::random_device{}()};
 
     HttpResp lastResp;
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
         if (attempt > 0) {
-            int baseMs = 1000 * (1 << (attempt - 1)); // 1s, 2s, 4s, 8s
-            int jitter = std::uniform_int_distribution<int>(0, baseMs / 2)(rng);
-            int delayMs = baseMs + jitter;
-            LOG("%s Backoff %s %s: attempt %d, waiting %dms",
-                LogTag(), method, path.c_str(), attempt + 1, delayMs);
-            std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+            int delayMs = ComputeBackoffMs(attempt, &lastResp);
+            if (delayMs > 0) {
+                LOG("%s Backoff %s %s: attempt %d, waiting %dms",
+                    LogTag(), method, path.c_str(), attempt + 1, delayMs);
+                SleepBackoffMs(delayMs);
+            }
         }
         auto token = GetAccessToken();
         if (token.empty()) {
@@ -261,17 +336,64 @@ HttpResp CloudProviderBase::ApiRequest(const char* method, const std::string& pa
             LOG("%s TLS failure for %s %s, not retrying", LogTag(), method, path.c_str());
             return lastResp;
         }
+        if (lastResp.status >= 200 && lastResp.status < 300) {
+            RecordApiSuccess();
+            return lastResp;
+        }
         bool rateLimited = IsRateLimited(lastResp.status, lastResp.body);
-        bool timedOut = (lastResp.status == 0);
-        if (!rateLimited && !timedOut) return lastResp;
-        if (rateLimited)
-            g_rateLimitHits.fetch_add(1, std::memory_order_relaxed);
-        LOG("%s %s (%s attempt %d, HTTP %d), retrying",
-            LogTag(), rateLimited ? "Rate limited" : "Timeout",
-            method, attempt + 1, lastResp.status);
+        bool transient = IsTransientError(lastResp.status, lastResp.body);
+        if (!rateLimited && !transient) {
+            if (lastResp.status != 404) {
+                auto desc = DescribeError(lastResp.status, lastResp.body);
+                if (!desc.empty()) {
+                    LOG("%s Non-retryable error (%s %s, HTTP %d, %s)",
+                        LogTag(), method, path.c_str(), lastResp.status, desc.c_str());
+                }
+            }
+            return lastResp;
+        }
+        if (rateLimited) {
+            RecordRateLimit(lastResp);
+        }
+        auto desc = DescribeError(lastResp.status, lastResp.body);
+        if (!desc.empty()) {
+            LOG("%s %s (%s attempt %d, HTTP %d, %s), retrying",
+                LogTag(), rateLimited ? "Rate limited" : "Transient error",
+                method, attempt + 1, lastResp.status, desc.c_str());
+        } else {
+            LOG("%s %s (%s attempt %d, HTTP %d), retrying",
+                LogTag(), rateLimited ? "Rate limited" : "Timeout/transient",
+                method, attempt + 1, lastResp.status);
+        }
     }
-    LOG("%s Retries exhausted for %s %s (HTTP %d)", LogTag(), method, path.c_str(), lastResp.status);
+    auto desc = DescribeError(lastResp.status, lastResp.body);
+    if (!desc.empty()) {
+        LOG("%s Retries exhausted for %s %s (HTTP %d, %s)",
+            LogTag(), method, path.c_str(), lastResp.status, desc.c_str());
+    } else {
+        LOG("%s Retries exhausted for %s %s (HTTP %d)",
+            LogTag(), method, path.c_str(), lastResp.status);
+    }
     return lastResp;
+}
+
+bool CloudProviderBase::InitForTesting(std::unique_ptr<IHttpTransport> transport,
+                                       std::unique_ptr<ITokenStore> tokenStore,
+                                       const std::string& tokenPath) {
+    m_tokenPath = tokenPath;
+    m_transport = std::move(transport);
+    m_tokenStore = std::move(tokenStore);
+    if (!m_transport || !m_transport->Init()) return false;
+    LoadTokens();
+    m_initialized = true;
+    return true;
+}
+
+void CloudProviderBase::SetTimingForTesting(int minSpacingMs, int backoffBaseMs) {
+    m_minSpacingOverrideMs.store(minSpacingMs, std::memory_order_relaxed);
+    m_backoffBaseMs.store(backoffBaseMs < 0 ? 0 : backoffBaseMs, std::memory_order_relaxed);
+    m_cooldownUntilTick.store(0, std::memory_order_relaxed);
+    m_consecutiveRateLimits.store(0, std::memory_order_relaxed);
 }
 
 // ── Init / Shutdown / IsAuthenticated ──────────────────────────────────────

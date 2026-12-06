@@ -33,8 +33,138 @@ std::string GoogleDriveProvider::BuildRefreshBody(const std::string& refreshToke
         "&grant_type=refresh_token";
 }
 
+static std::string SanitizeLogField(const std::string& raw, size_t maxLen) {
+    std::string out;
+    out.reserve((std::min)(raw.size(), maxLen));
+    bool prevSpace = false;
+    for (unsigned char c : raw) {
+        if (out.size() >= maxLen) break;
+        if (c == '\r' || c == '\n' || c == '\t') {
+            if (!prevSpace && !out.empty()) {
+                out.push_back(' ');
+                prevSpace = true;
+            }
+            continue;
+        }
+        if (c < 0x20 || c >= 0x7f) continue;
+        if (c == ' ') {
+            if (prevSpace || out.empty()) continue;
+            prevSpace = true;
+        } else {
+            prevSpace = false;
+        }
+        out.push_back((char)c);
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+GoogleDriveProvider::ApiErrorInfo GoogleDriveProvider::ParseApiError(
+    int status, const std::string& body) {
+    ApiErrorInfo info;
+    if (status == 0) {
+        info.reason = "networkTimeout";
+        info.scope = "network";
+        info.isTransient = true;
+        return info;
+    }
+
+    if (!body.empty() && body.find('{') != std::string::npos) {
+        auto j = Json::Parse(body);
+        if (j.type == Json::Type::Object && j.has("error") &&
+            j["error"].type == Json::Type::Object) {
+            const auto& err = j["error"];
+            if (err.has("errors") && err["errors"].type == Json::Type::Array &&
+                err["errors"].size() > 0) {
+                const auto& first = err["errors"][(size_t)0];
+                if (first.type == Json::Type::Object) {
+                    if (first.has("reason"))
+                        info.reason = SanitizeLogField(first["reason"].str(), 64);
+                    if (first.has("domain"))
+                        info.domain = SanitizeLogField(first["domain"].str(), 64);
+                    if (first.has("message"))
+                        info.message = SanitizeLogField(first["message"].str(), 120);
+                }
+            }
+            if (info.reason.empty() && err.has("status")) {
+                info.reason = SanitizeLogField(err["status"].str(), 64);
+            }
+            if (info.message.empty() && err.has("message")) {
+                info.message = SanitizeLogField(err["message"].str(), 120);
+            }
+        }
+    }
+
+    if (status == 429) {
+        info.isRateLimit = true;
+        if (info.reason.empty()) info.reason = "tooManyRequests";
+    } else if (status == 403) {
+        if (info.reason == "userRateLimitExceeded") {
+            info.isRateLimit = true;
+            info.scope = "per-user";
+        } else if (info.reason == "rateLimitExceeded") {
+            info.isRateLimit = true;
+            info.scope = "project/general";
+        } else if (info.reason == "sharingRateLimitExceeded") {
+            info.isRateLimit = true;
+            info.scope = "sharing";
+        } else if (info.reason == "dailyLimitExceeded" || info.reason == "quotaExceeded") {
+            info.isRateLimit = true;
+            info.scope = "quota";
+        } else if (info.reason == "backendError" || info.reason == "internalError") {
+            info.isTransient = true;
+            info.scope = "server";
+        } else if (info.reason == "insufficientFilePermissions" ||
+                   info.reason == "forbidden" ||
+                   info.reason == "appNotAuthorizedToFile" ||
+                   info.reason == "storageQuotaExceeded" ||
+                   info.reason == "domainPolicy") {
+            info.scope = "permission/storage";
+        } else if (info.reason.empty() &&
+                   body.find("rateLimitExceeded") != std::string::npos) {
+            // Fallback for truncated/non-JSON rate-limit bodies.
+            info.isRateLimit = true;
+            info.reason = (body.find("userRateLimitExceeded") != std::string::npos)
+                ? "userRateLimitExceeded" : "rateLimitExceeded";
+            info.scope = (info.reason == "userRateLimitExceeded")
+                ? "per-user" : "project/general";
+        }
+    } else if (status == 500 || status == 502 || status == 503 || status == 504) {
+        info.isTransient = true;
+        info.scope = "server";
+    }
+
+    if (info.scope.empty() && info.isRateLimit) {
+        info.scope = (info.reason == "userRateLimitExceeded") ? "per-user" : "project/general";
+    }
+    return info;
+}
+
 bool GoogleDriveProvider::IsRateLimited(int status, const std::string& body) const {
-    return status == 429 || (status == 403 && body.find("rateLimitExceeded") != std::string::npos);
+    return ParseApiError(status, body).isRateLimit;
+}
+
+bool GoogleDriveProvider::IsTransientError(int status, const std::string& body) const {
+    return ParseApiError(status, body).isTransient;
+}
+
+std::string GoogleDriveProvider::DescribeError(int status, const std::string& body) const {
+    auto info = ParseApiError(status, body);
+    if (info.reason.empty() && info.message.empty()) return {};
+    std::string out;
+    if (!info.reason.empty()) {
+        out += "reason=" + info.reason;
+        if (!info.scope.empty()) out += " [" + info.scope + "]";
+    }
+    if (!info.domain.empty()) {
+        if (!out.empty()) out += ", ";
+        out += "domain=" + info.domain;
+    }
+    if (!info.message.empty()) {
+        if (!out.empty()) out += ", ";
+        out += "msg=\"" + info.message + "\"";
+    }
+    return out;
 }
 
 std::string GoogleDriveProvider::EscapeQuery(const std::string& s) const {
@@ -795,27 +925,35 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::UploadOrUpdate(
         std::string("Content-Type: multipart/related; boundary=") + boundary};
 
     HttpResp r;
-    static thread_local std::mt19937 rng{std::random_device{}()};
     for (int attempt = 0; attempt < 5; ++attempt) {
         if (attempt > 0) {
-            int baseMs = 1000 * (1 << (attempt - 1)); // 1s, 2s, 4s, 8s
-            int jitter = std::uniform_int_distribution<int>(0, baseMs / 2)(rng);
-            int delayMs = baseMs + jitter;
-            LOG("[GDrive] Upload backoff attempt %d, waiting %dms", attempt + 1, delayMs);
-            std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+            int delayMs = ComputeBackoffMs(attempt, &r);
+            if (delayMs > 0) {
+                LOG("[GDrive] Upload backoff attempt %d, waiting %dms", attempt + 1, delayMs);
+                SleepBackoffMs(delayMs);
+            }
             token = GetAccessToken();
             if (token.empty()) return UploadStatus::Error;
             uploadHdrs[0] = "Authorization: Bearer " + token;
         }
         ThrottleApiCall();
         r = Request(method, "www.googleapis.com", path, body, uploadHdrs);
+        if (r.tlsFailure) {
+            LOG("[GDrive] Upload TLS failure for '%s', not retrying", name.c_str());
+            return UploadStatus::Error;
+        }
+        if (r.status >= 200 && r.status < 300) {
+            RecordApiSuccess();
+            break;
+        }
         bool rateLimited = IsRateLimited(r.status, r.body);
-        bool timedOut = (r.status == 0);
-        if (!rateLimited && !timedOut) break;
-        if (rateLimited)
-            g_rateLimitHits.fetch_add(1, std::memory_order_relaxed);
-        LOG("[GDrive] Upload %s (attempt %d, HTTP %d)",
-            rateLimited ? "rate limited" : "timeout", attempt + 1, r.status);
+        bool transient = IsTransientError(r.status, r.body);
+        if (!rateLimited && !transient) break;
+        if (rateLimited) RecordRateLimit(r);
+        auto desc = DescribeError(r.status, r.body);
+        LOG("[GDrive] Upload %s (attempt %d, HTTP %d%s%s)",
+            rateLimited ? "rate limited" : "transient error", attempt + 1, r.status,
+            desc.empty() ? "" : ", ", desc.c_str());
     }
 
     if (r.status == 404 && !existingId.empty()) {
@@ -823,7 +961,9 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::UploadOrUpdate(
         return UploadStatus::MissingTarget;
     }
     if (r.status < 200 || r.status >= 300) {
-        LOG("[GDrive] Upload '%s' failed: HTTP %d", name.c_str(), r.status);
+        auto desc = DescribeError(r.status, r.body);
+        LOG("[GDrive] Upload '%s' failed: HTTP %d%s%s", name.c_str(), r.status,
+            desc.empty() ? "" : ", ", desc.c_str());
         return UploadStatus::Error;
     }
     auto uploadedId = Json::Parse(r.body)["id"].str();
@@ -863,18 +1003,36 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::ResumableUpload(
     };
 
     HttpResp initResp;
-    for (int attempt = 0; attempt < 3; ++attempt) {
+    for (int attempt = 0; attempt < 5; ++attempt) {
         if (attempt > 0) {
-            std::this_thread::sleep_for(std::chrono::seconds(attempt));
+            int delayMs = ComputeBackoffMs(attempt, &initResp);
+            if (delayMs > 0) {
+                LOG("[GDrive] Resumable init backoff attempt %d, waiting %dms",
+                    attempt + 1, delayMs);
+                SleepBackoffMs(delayMs);
+            }
             token = GetAccessToken();
             if (token.empty()) return UploadStatus::Error;
             initHdrs[0] = "Authorization: Bearer " + token;
         }
         ThrottleApiCall();
         initResp = Request(method, "www.googleapis.com", initPath, metaJson, initHdrs);
-        if (!IsRateLimited(initResp.status, initResp.body)) break;
-        LOG("[GDrive] Rate limited (resumable init attempt %d), backing off %ds",
-            attempt + 1, attempt + 1);
+        if (initResp.tlsFailure) {
+            LOG("[GDrive] Resumable init TLS failure for '%s', not retrying", name.c_str());
+            return UploadStatus::Error;
+        }
+        if (initResp.status >= 200 && initResp.status < 300) {
+            RecordApiSuccess();
+            break;
+        }
+        bool rateLimited = IsRateLimited(initResp.status, initResp.body);
+        bool transient = IsTransientError(initResp.status, initResp.body);
+        if (!rateLimited && !transient) break;
+        if (rateLimited) RecordRateLimit(initResp);
+        auto desc = DescribeError(initResp.status, initResp.body);
+        LOG("[GDrive] Resumable init %s (attempt %d, HTTP %d%s%s)",
+            rateLimited ? "rate limited" : "transient error", attempt + 1, initResp.status,
+            desc.empty() ? "" : ", ", desc.c_str());
     }
 
     if (initResp.status == 404 && !existingId.empty()) {
@@ -882,7 +1040,9 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::ResumableUpload(
         return UploadStatus::MissingTarget;
     }
     if (initResp.status < 200 || initResp.status >= 300) {
-        LOG("[GDrive] Resumable init '%s' failed: HTTP %d", name.c_str(), initResp.status);
+        auto desc = DescribeError(initResp.status, initResp.body);
+        LOG("[GDrive] Resumable init '%s' failed: HTTP %d%s%s", name.c_str(), initResp.status,
+            desc.empty() ? "" : ", ", desc.c_str());
         return UploadStatus::Error;
     }
 
@@ -902,17 +1062,29 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::ResumableUpload(
     };
 
     HttpResp dataResp;
-    for (int attempt = 0; attempt < 3; ++attempt) {
+    for (int attempt = 0; attempt < 5; ++attempt) {
         if (attempt > 0) {
-            std::this_thread::sleep_for(std::chrono::seconds(attempt * 2));
+            int delayMs = ComputeBackoffMs(attempt, &dataResp);
+            if (delayMs > 0) SleepBackoffMs(delayMs);
         }
         ThrottleApiCall();
         dataResp = RequestUrl("PUT", sessionUrl, dataBody, dataHdrs);
-        if (dataResp.status == 200 || dataResp.status == 201) break;
-        if (!IsRateLimited(dataResp.status, dataResp.body) &&
-            dataResp.status != 0 && dataResp.status != 503) break;
-        LOG("[GDrive] Resumable upload '%s' retry %d (HTTP %d)",
-            name.c_str(), attempt + 1, dataResp.status);
+        if (dataResp.tlsFailure) {
+            LOG("[GDrive] Resumable upload TLS failure for '%s', not retrying", name.c_str());
+            return UploadStatus::Error;
+        }
+        if (dataResp.status == 200 || dataResp.status == 201) {
+            RecordApiSuccess();
+            break;
+        }
+        bool rateLimited = IsRateLimited(dataResp.status, dataResp.body);
+        bool transient = IsTransientError(dataResp.status, dataResp.body);
+        if (!rateLimited && !transient) break;
+        if (rateLimited) RecordRateLimit(dataResp);
+        auto desc = DescribeError(dataResp.status, dataResp.body);
+        LOG("[GDrive] Resumable upload '%s' retry %d (HTTP %d%s%s)",
+            name.c_str(), attempt + 1, dataResp.status,
+            desc.empty() ? "" : ", ", desc.c_str());
     }
 
     if (dataResp.status == 404 && !existingId.empty()) {
@@ -920,7 +1092,9 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::ResumableUpload(
         return UploadStatus::MissingTarget;
     }
     if (dataResp.status < 200 || dataResp.status >= 300) {
-        LOG("[GDrive] Resumable upload '%s' failed: HTTP %d", name.c_str(), dataResp.status);
+        auto desc = DescribeError(dataResp.status, dataResp.body);
+        LOG("[GDrive] Resumable upload '%s' failed: HTTP %d%s%s", name.c_str(), dataResp.status,
+            desc.empty() ? "" : ", ", desc.c_str());
         return UploadStatus::Error;
     }
 
@@ -1002,8 +1176,9 @@ void GoogleDriveProvider::MergeDuplicateFolder(const std::string& keepId,
 bool GoogleDriveProvider::DeleteById(const std::string& fileId) {
     auto r = ApiRequest("DELETE", "/drive/v3/files/" + fileId, "", "");
     if (r.status < 200 || r.status >= 300) {
-        LOG("[GDrive] DeleteById %s: HTTP %d body=%s",
-            fileId.c_str(), r.status, r.body.substr(0, 200).c_str());
+        auto desc = DescribeError(r.status, r.body);
+        LOG("[GDrive] DeleteById %s: HTTP %d%s%s",
+            fileId.c_str(), r.status, desc.empty() ? "" : ", ", desc.c_str());
     }
     return r.status >= 200 && r.status < 300;
 }
@@ -1125,7 +1300,9 @@ bool GoogleDriveProvider::UploadBatch(const std::vector<UploadItem>& items) {
     auto batchStart = std::chrono::steady_clock::now();
     uint64_t rlBefore = g_rateLimitHits.load(std::memory_order_relaxed);
 
-    static constexpr size_t kMaxParallel = 10;                 // native @nClientCloudMaxNumParallelUploads
+    // Limit concurrent Drive uploads to 4 to avoid burst rate limits while
+    // keeping home uplinks saturated.
+    static constexpr size_t kMaxParallel = 4;
     // Lower than native's 64MB: Drive throttles per connection, so capping in-flight
     // bytes keeps each blob above the request receive timeout on a home uplink.
     // Runtime-configurable (config.json "upload_inflight_mb"); default 24 MB.

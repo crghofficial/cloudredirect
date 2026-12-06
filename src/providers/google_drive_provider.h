@@ -27,6 +27,16 @@ public:
     std::vector<SearchHit> SearchByName(const std::string& filename,
                                         bool* outSupported = nullptr) override;
 
+    struct ApiErrorInfo {
+        std::string reason;
+        std::string domain;
+        std::string scope;   // "per-user", "project/general", "quota", "server", "permission", etc.
+        std::string message; // sanitized single-line summary (never raw body/tokens)
+        bool isRateLimit = false;
+        bool isTransient = false;
+    };
+    static ApiErrorInfo ParseApiError(int status, const std::string& body);
+
 protected:
     // CloudProviderBase hooks
     const char* LogTag() const override { return "[GDrive]"; }
@@ -35,8 +45,11 @@ protected:
     const char* TokenEndpointHost() const override { return "oauth2.googleapis.com"; }
     const char* TokenEndpointPath() const override { return "/token"; }
     const char* AuthFailureName() const override { return "Google Drive"; }
+    int MinApiSpacingMs() const override { return 100; }
     std::string BuildRefreshBody(const std::string& refreshToken) const override;
     bool IsRateLimited(int status, const std::string& body) const override;
+    bool IsTransientError(int status, const std::string& body) const override;
+    std::string DescribeError(int status, const std::string& body) const override;
 
 private:
     // Google Drive folder/file ID cache

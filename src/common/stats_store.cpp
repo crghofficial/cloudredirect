@@ -14,6 +14,9 @@
 #include <thread>
 #include <unordered_set>
 #include <condition_variable>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -2121,6 +2124,11 @@ void RetryNativeImportsAfterLogin() {
         considered, imported);
     // Deliberately NO PushAccountBlobIfDirty() here: the sweep only flags dirty;
     // the next natural push (unlock capture / EndSession / FlushAll) uploads.
+}
+
+void MarkCloudBlobDirty() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_accountBlobDirty = true;
 }
 
 std::vector<uint32_t> RefreshFromCloud(const std::vector<uint32_t>& appIds) {

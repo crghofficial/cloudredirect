@@ -427,9 +427,14 @@ static void EnsureInitialized() {
 
                 Json::Value root = Json::Object();
                 std::vector<uint8_t> cur;
-                if (CloudStorage::DownloadCloudMetadataWithLegacyFallback(
-                        accountId, CloudIntercept::kAccountScopeAppId, "stats.json",
-                        nullptr, cur) && !cur.empty()) {
+                auto fetch = CloudStorage::FetchCloudMetadataStatus(
+                    accountId, CloudIntercept::kAccountScopeAppId, "stats.json", cur);
+                if (fetch == CloudStorage::MetadataFetch::Error) {
+                    LOG("[Stats] pushAll aborted: transient cloud read error on stats.json; deferring upload to preserve other devices' stats");
+                    StatsStore::MarkCloudBlobDirty();
+                    return;
+                }
+                if (fetch == CloudStorage::MetadataFetch::Ok && !cur.empty()) {
                     Json::Value parsed = Json::Parse(
                         std::string(reinterpret_cast<const char*>(cur.data()), cur.size()));
                     if (parsed.type == Json::Type::Object) root = std::move(parsed);

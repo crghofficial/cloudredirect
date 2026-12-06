@@ -11,6 +11,7 @@
 class ICloudProvider {
 public:
     enum class ExistsStatus { Missing, Exists, Error };
+    enum class DownloadStatus { Ok, Missing, Error };
 
     virtual ~ICloudProvider() = default;
 
@@ -43,6 +44,16 @@ public:
 
     virtual bool Download(const std::string& path,
                           std::vector<uint8_t>& outData) = 0;
+
+    // Distinguishes confirmed absence from transient/API errors in one round-trip
+    // when overridden; default preserves existing provider behavior.
+    virtual DownloadStatus DownloadWithStatus(const std::string& path,
+                                              std::vector<uint8_t>& outData) {
+        if (Download(path, outData)) return DownloadStatus::Ok;
+        return CheckExists(path) == ExistsStatus::Missing
+            ? DownloadStatus::Missing
+            : DownloadStatus::Error;
+    }
 
     virtual bool Remove(const std::string& path) = 0;
 

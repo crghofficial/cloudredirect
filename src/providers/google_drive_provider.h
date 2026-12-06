@@ -17,6 +17,8 @@ public:
     bool Upload(const std::string& path, const uint8_t* data, size_t len) override;
     bool UploadBatch(const std::vector<UploadItem>& items) override;
     bool Download(const std::string& path, std::vector<uint8_t>& outData) override;
+    DownloadStatus DownloadWithStatus(const std::string& path,
+                                      std::vector<uint8_t>& outData) override;
     bool Remove(const std::string& path) override;
     ExistsStatus CheckExists(const std::string& path) override;
     std::vector<FileInfo> List(const std::string& prefix) override;
@@ -114,6 +116,8 @@ private:
                        std::vector<RemoteFile>& out,
                        bool* outComplete = nullptr, int depth = 0);
     std::optional<std::vector<uint8_t>> DownloadFileById(const std::string& fileId);
+    DownloadStatus DownloadFileByIdStatus(const std::string& fileId,
+                                          std::vector<uint8_t>& outData);
     LookupStatus FindFileInFolderStatus(const std::string& name, const std::string& folderId,
                                         std::string* outId = nullptr);
     DuplicateFileIdsResult FindDuplicateFileIdsInFolder(const std::string& name,

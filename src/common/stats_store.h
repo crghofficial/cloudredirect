@@ -129,6 +129,10 @@ void ResetForTesting();
 // (another device played) for a live notification. Runs in the background.
 std::vector<uint32_t> RefreshFromCloud(const std::vector<uint32_t>& appIds);
 
+// Mark the account-wide stats blob dirty again (e.g., when a pushAll RMW read
+// fails transiently and aborts to avoid clobbering another device's stats).
+void MarkCloudBlobDirty();
+
 // Returns true if data exists on disk.
 bool LoadAppStats(uint32_t appId, AppStats& out);
 

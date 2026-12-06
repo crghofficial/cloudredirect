@@ -444,13 +444,17 @@ std::string GoogleDriveProvider::GetRootFolder() {
         if (it != m_folders.end()) return it->second;
     }
     std::string id;
-    if (LookupRootFolder(&id) == LookupStatus::Exists) {
+    auto st = LookupRootFolder(&id);
+    if (st == LookupStatus::Exists) {
         if (!id.empty()) {
             std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
             m_folders["root"] = id;
         }
         return id;
     }
+    // Never create a duplicate folder when the lookup failed due to API/network error.
+    if (st != LookupStatus::Missing) return {};
+
     // Serialize folder creation to prevent duplicate folders from concurrent workers
     std::lock_guard<std::recursive_mutex> createLock(m_folderCreateMtx);
     {
@@ -474,13 +478,16 @@ std::string GoogleDriveProvider::GetAccountFolder(uint32_t accountId) {
         if (it != m_folders.end()) return it->second;
     }
     std::string id;
-    if (LookupAccountFolder(accountId, &id) == LookupStatus::Exists) {
+    auto st = LookupAccountFolder(accountId, &id);
+    if (st == LookupStatus::Exists) {
         if (!id.empty()) {
             std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
             m_folders[key] = id;
         }
         return id;
     }
+    if (st != LookupStatus::Missing) return {};
+
     // Serialize folder creation to prevent duplicate folders from concurrent workers
     std::lock_guard<std::recursive_mutex> createLock(m_folderCreateMtx);
     {
@@ -508,13 +515,16 @@ std::string GoogleDriveProvider::GetAppFolder(uint32_t accountId, uint32_t appId
         if (it != m_folders.end()) return it->second;
     }
     std::string id;
-    if (LookupAppFolder(accountId, appId, &id) == LookupStatus::Exists) {
+    auto st = LookupAppFolder(accountId, appId, &id);
+    if (st == LookupStatus::Exists) {
         if (!id.empty()) {
             std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
             m_folders[key] = id;
         }
         return id;
     }
+    if (st != LookupStatus::Missing) return {};
+
     // Serialize folder creation to prevent duplicate folders from concurrent workers
     std::lock_guard<std::recursive_mutex> createLock(m_folderCreateMtx);
     {
@@ -541,8 +551,8 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::ResolveSubfolders(
         return LookupStatus::Exists;
     }
 
-    // Hold the creation mutex only during CreateDriveFolder; FindDriveFolder (network
-    // I/O) runs unlocked so threads can resolve existing folders concurrently.
+    // Hold the creation mutex only during CreateDriveFolder; FindDriveFolderStatus
+    // (network I/O) runs unlocked so threads can resolve existing folders concurrently.
     std::unique_lock<std::recursive_mutex> createLock(m_folderCreateMtx, std::defer_lock);
 
     std::string current = parentId;
@@ -564,8 +574,14 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::ResolveSubfolders(
                 }
             }
 
-            std::string id = FindDriveFolder(seg, current);
-            if (id.empty()) {
+            std::string id;
+            auto lookupStatus = FindDriveFolderStatus(seg, current, &id);
+            if (lookupStatus == LookupStatus::Error) {
+                // Propagate API/network errors instead of pretending the folder is
+                // missing or creating a duplicate folder after HTTP 403/5xx.
+                return LookupStatus::Error;
+            }
+            if (lookupStatus == LookupStatus::Missing) {
                 if (!create) return LookupStatus::Missing;
                 if (!createLock.owns_lock()) createLock.lock();
                 // Re-check cache after acquiring the creation lock.
@@ -692,14 +708,30 @@ bool GoogleDriveProvider::ListRecursive(const std::string& folderId, const std::
     return true;
 }
 
+ICloudProvider::DownloadStatus
+GoogleDriveProvider::DownloadFileByIdStatus(const std::string& fileId,
+                                              std::vector<uint8_t>& outData) {
+    auto r = ApiGet("/drive/v3/files/" + fileId + "?alt=media");
+    if (r.status == 200) {
+        outData.assign(r.body.begin(), r.body.end());
+        return DownloadStatus::Ok;
+    }
+    if (r.status == 404) {
+        return DownloadStatus::Missing;
+    }
+    auto desc = DescribeError(r.status, r.body);
+    LOG("[GDrive] DownloadFileById: HTTP %d%s%s",
+        r.status, desc.empty() ? "" : ", ", desc.c_str());
+    return DownloadStatus::Error;
+}
+
 std::optional<std::vector<uint8_t>>
 GoogleDriveProvider::DownloadFileById(const std::string& fileId) {
-    auto r = ApiGet("/drive/v3/files/" + fileId + "?alt=media");
-    if (r.status != 200) {
-        LOG("[GDrive] DownloadFileById: HTTP %d", r.status);
+    std::vector<uint8_t> data;
+    if (DownloadFileByIdStatus(fileId, data) != DownloadStatus::Ok) {
         return std::nullopt;
     }
-    return std::vector<uint8_t>(r.body.begin(), r.body.end());
+    return data;
 }
 
 std::vector<ICloudProvider::SearchHit>
@@ -1189,12 +1221,12 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::ResolvePath(uint32_t acco
                                                                     std::string& outLeafName,
                                                                     bool create) {
     std::string appFolder;
-    LookupStatus appStatus = create
-        ? (GetAppFolder(accountId, appId).empty() ? LookupStatus::Error : LookupStatus::Exists)
-        : LookupAppFolder(accountId, appId, &appFolder);
-    if (create && appStatus == LookupStatus::Exists) {
+    LookupStatus appStatus = LookupStatus::Error;
+    if (create) {
         appFolder = GetAppFolder(accountId, appId);
-        if (appFolder.empty()) return LookupStatus::Error;
+        appStatus = appFolder.empty() ? LookupStatus::Error : LookupStatus::Exists;
+    } else {
+        appStatus = LookupAppFolder(accountId, appId, &appFolder);
     }
     if (appStatus != LookupStatus::Exists) return appStatus;
 
@@ -1271,11 +1303,20 @@ bool GoogleDriveProvider::Upload(const std::string& path,
                 != LookupStatus::Exists) {
                 return false;
             }
-            existingId = FindFileInFolder(leafName, parentId);
+            std::string foundId;
+            auto lookupSt = FindFileInFolderStatus(leafName, parentId, &foundId);
+            if (lookupSt == LookupStatus::Error) return false;
+            existingId = (lookupSt == LookupStatus::Exists) ? foundId : std::string();
             uploadStatus = UploadOrUpdate(leafName, parentId, data, len, 0, existingId);
         }
     } else {
-        existingId = FindFileInFolder(leafName, parentId);
+        std::string foundId;
+        auto lookupSt = FindFileInFolderStatus(leafName, parentId, &foundId);
+        if (lookupSt == LookupStatus::Error) {
+            LOG("[GDriveProvider] Upload FAILED %s (file lookup error)", path.c_str());
+            return false;
+        }
+        existingId = (lookupSt == LookupStatus::Exists) ? foundId : std::string();
         uploadStatus = UploadOrUpdate(leafName, parentId, data, len, 0, existingId);
         // Dedup check: delete stale copies if cross-PC race created duplicates.
         if (uploadStatus == UploadStatus::Success && existingId.empty()) {
@@ -1397,39 +1438,56 @@ bool GoogleDriveProvider::UploadBatch(const std::vector<UploadItem>& items) {
     return true;
 }
 
-bool GoogleDriveProvider::Download(const std::string& path,
-                                    std::vector<uint8_t>& outData) {
+ICloudProvider::DownloadStatus GoogleDriveProvider::DownloadWithStatus(
+    const std::string& path, std::vector<uint8_t>& outData) {
+    outData.clear();
     uint32_t accountId, appId;
     std::string relFilename;
     if (!ParsePath(path, accountId, appId, relFilename) || relFilename.empty()) {
         LOG("[GDriveProvider] Download: bad path '%s'", path.c_str());
-        return false;
+        return DownloadStatus::Error;
     }
 
     std::string parentId, leafName;
     auto status = ResolvePath(accountId, appId, relFilename, parentId, leafName, /*create=*/false);
     if (status == LookupStatus::Missing) {
         LOG("[GDriveProvider] Download: '%s' not found on Drive", path.c_str());
-        return false;
+        return DownloadStatus::Missing;
     }
-    if (status != LookupStatus::Exists)
-        return false;
+    if (status != LookupStatus::Exists) {
+        LOG("[GDriveProvider] Download FAILED %s (folder lookup error)", path.c_str());
+        return DownloadStatus::Error;
+    }
 
-    auto fileId = FindFileInFolder(leafName, parentId);
-    if (fileId.empty()) {
+    std::string fileId;
+    auto fileStatus = FindFileInFolderStatus(leafName, parentId, &fileId);
+    if (fileStatus == LookupStatus::Missing) {
         LOG("[GDriveProvider] Download: '%s' not found on Drive", path.c_str());
-        return false;
+        return DownloadStatus::Missing;
+    }
+    if (fileStatus != LookupStatus::Exists || fileId.empty()) {
+        LOG("[GDriveProvider] Download FAILED %s (file lookup error)", path.c_str());
+        return DownloadStatus::Error;
     }
 
-    auto data = DownloadFileById(fileId);
-    if (!data.has_value()) {
+    auto dlStatus = DownloadFileByIdStatus(fileId, outData);
+    if (dlStatus == DownloadStatus::Missing) {
+        InvalidateFileChild(parentId, leafName);
+        LOG("[GDriveProvider] Download: '%s' not found on Drive (404)", path.c_str());
+        return DownloadStatus::Missing;
+    }
+    if (dlStatus != DownloadStatus::Ok) {
         LOG("[GDriveProvider] Download FAILED %s", path.c_str());
-        return false;
+        return DownloadStatus::Error;
     }
 
-    outData = std::move(data.value());
     LOG("[GDriveProvider] Downloaded %s (%zu bytes)", path.c_str(), outData.size());
-    return true;
+    return DownloadStatus::Ok;
+}
+
+bool GoogleDriveProvider::Download(const std::string& path,
+                                    std::vector<uint8_t>& outData) {
+    return DownloadWithStatus(path, outData) == DownloadStatus::Ok;
 }
 
 bool GoogleDriveProvider::Remove(const std::string& path) {

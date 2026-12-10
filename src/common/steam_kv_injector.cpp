@@ -390,6 +390,8 @@ struct Resolved {
     KvSetInt32Fn    kvSetInt32      = nullptr;
     KvSetStringFn   kvSetString     = nullptr;
     uint32_t        cacheOffset     = 0;
+    uint32_t        rootOffset      = 0x28;
+    uint32_t        nodesOffset     = 0x40;
 };
 
 static Resolved g_r;
@@ -420,13 +422,25 @@ bool Init() {
         }
 
         LinuxKv64::Addresses addrs;
-        if (!LinuxKv64::Resolve(ranges, addrs)) {
-            LOG("[KvInjector] Linux x86_64 resolver failed validation; no KV writes enabled");
+        LinuxKv64::Diagnostics diag;
+        if (!LinuxKv64::Resolve(ranges, addrs, &diag)) {
+            LOG("[KvInjector] Linux x86_64 resolver failed at stage=%s "
+                "(setters=%d/%d/%d engine=%d layout=%d rbtree=%d root=0x%x nodes=0x%x "
+                "global=%d quota=%d find4=%u/%u sec=%d findRo=%d); no KV writes enabled",
+                diag.failedStage,
+                diag.hasSetU64 ? 1 : 0, diag.hasSetInt ? 1 : 0, diag.hasSetString ? 1 : 0,
+                diag.hasEngine ? 1 : 0, diag.hasReadConfigLayout ? 1 : 0,
+                diag.hasRbTreeWalk ? 1 : 0, diag.rootOffset, diag.nodesOffset,
+                diag.hasEngineGlobal ? 1 : 0, diag.hasQuotaString ? 1 : 0,
+                diag.findKey4Targets, diag.findKey4Calls,
+                diag.hasGetSection ? 1 : 0, diag.hasFindKeyRo ? 1 : 0);
             return;
         }
 
         g_r.globalEnginePtr = reinterpret_cast<void**>(addrs.engineGlobal);
         g_r.cacheOffset     = addrs.cacheOffset;
+        g_r.rootOffset      = addrs.rootOffset;
+        g_r.nodesOffset     = addrs.nodesOffset;
         g_r.readConfigU64   = reinterpret_cast<ReadConfigU64Fn>(addrs.readConfig);
         g_r.getSection      = reinterpret_cast<GetSectionFn>(addrs.getSection);
         g_r.kvFindKey       = reinterpret_cast<KvFindKeyFn>(addrs.findKey);
@@ -435,9 +449,9 @@ bool Init() {
         g_r.kvSetString     = reinterpret_cast<KvSetStringFn>(addrs.setString);
         g_ready.store(true, std::memory_order_release);
 
-        LOG("[KvInjector] Linux x86_64 resolved: engine=%p cache=0x%x read=%p section=%p find=%p "
-            "setters=%p/%p/%p",
-            g_r.globalEnginePtr, g_r.cacheOffset,
+        LOG("[KvInjector] Linux x86_64 resolved: engine=%p cache=0x%x tree=0x%x/0x%x "
+            "read=%p section=%p find=%p setters=%p/%p/%p",
+            g_r.globalEnginePtr, g_r.cacheOffset, g_r.rootOffset, g_r.nodesOffset,
             reinterpret_cast<void*>(addrs.readConfig),
             reinterpret_cast<void*>(addrs.getSection),
             reinterpret_cast<void*>(addrs.findKey),
@@ -464,13 +478,13 @@ static void* GetCachePtr() {
 // Read each node into local storage before following its child indices.
 // A stale or corrupt index must not turn a lookup into an unchecked read.
 static void* ResolveAppInfo(void* cache, uint32_t appId) {
-    if (!cache)
+    if (!cache || g_r.nodesOffset != g_r.rootOffset + 0x18)
         return nullptr;
     auto* bytes = static_cast<uint8_t*>(cache);
     int32_t index = -1;
     uintptr_t nodes = 0;
-    if (!VtableHook::ReadMemory(bytes + 0x28, &index, sizeof(index)) ||
-        !VtableHook::ReadMemory(bytes + 0x40, &nodes, sizeof(nodes)) || !nodes)
+    if (!VtableHook::ReadMemory(bytes + g_r.rootOffset, &index, sizeof(index)) ||
+        !VtableHook::ReadMemory(bytes + g_r.nodesOffset, &nodes, sizeof(nodes)) || !nodes)
         return nullptr;
     struct Node {
         int32_t left, right;

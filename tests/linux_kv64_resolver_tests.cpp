@@ -31,7 +31,9 @@ int main(int argc, char **argv) {
     Require(!LinuxKv64::ClipRange(0x337a000, 0x3380000, 0, 0x3379cc0, false, true, clipped),
             "unrelated mapping accepted");
     LinuxKv64::Addresses a;
-    Require(!LinuxKv64::Resolve(small, a), "partial image accepted");
+    LinuxKv64::Diagnostics diag;
+    Require(!LinuxKv64::Resolve(small, a, &diag), "partial image accepted");
+    Require(std::strcmp(diag.failedStage, "setters") == 0, "unexpected failure stage on partial image");
     if (argc != 2) {
         std::cout << "synthetic resolver checks passed\n";
         return 0;
@@ -60,20 +62,45 @@ int main(int argc, char **argv) {
             ranges.push_back({base + ph[i].p_vaddr, base + ph[i].p_vaddr + ph[i].p_memsz,
                               bool(ph[i].p_flags & PF_X), bool(ph[i].p_flags & PF_W)});
         }
-    Require(LinuxKv64::Resolve(ranges, a), "actual Steam ELF resolver failed");
+    Require(LinuxKv64::Resolve(ranges, a, &diag), "actual Steam ELF resolver failed");
+    Require(a.nodesOffset == a.rootOffset + 0x18, "unexpected RB-tree offset spacing");
     std::cout << std::hex << "engine=" << a.engineGlobal - base << " cache=" << a.cacheOffset
+              << " tree=" << a.rootOffset << "/" << a.nodesOffset
               << " read=" << a.readConfig - base << " section=" << a.getSection - base
               << " find=" << a.findKey - base << " u64=" << a.setU64 - base
-              << " int=" << a.setInt - base << " string=" << a.setString - base << '\n';
+              << " int=" << a.setInt - base << " string=" << a.setString - base
+              << std::dec << " findCalls=" << diag.findKey4Calls << '\n';
+
+    LinuxKv64::Addresses corrupted;
+    LinuxKv64::Diagnostics corruptDiag;
+
     uint8_t original = *reinterpret_cast<uint8_t *>(a.setU64);
     *reinterpret_cast<uint8_t *>(a.setU64) = 0xcc;
-    LinuxKv64::Addresses corrupted;
-    Require(!LinuxKv64::Resolve(ranges, corrupted), "corrupted setter accepted");
+    Require(!LinuxKv64::Resolve(ranges, corrupted, &corruptDiag), "corrupted setter accepted");
+    Require(std::strcmp(corruptDiag.failedStage, "setters") == 0, "expected setters failure stage");
     *reinterpret_cast<uint8_t *>(a.setU64) = original;
-    original = *reinterpret_cast<uint8_t *>(a.readConfig + 0x80);
-    *reinterpret_cast<uint8_t *>(a.readConfig + 0x80) = 0xcc;
-    Require(!LinuxKv64::Resolve(ranges, corrupted), "corrupted helper call accepted");
-    *reinterpret_cast<uint8_t *>(a.readConfig + 0x80) = original;
+
+    original = *reinterpret_cast<uint8_t *>(a.readConfig);
+    *reinterpret_cast<uint8_t *>(a.readConfig) = 0xcc;
+    Require(!LinuxKv64::Resolve(ranges, corrupted, &corruptDiag), "corrupted readConfig accepted");
+    Require(std::strcmp(corruptDiag.failedStage, "read_config_layout") == 0, "expected read_config_layout failure stage");
+    *reinterpret_cast<uint8_t *>(a.readConfig) = original;
+
+    original = *reinterpret_cast<uint8_t *>(a.getSection);
+    *reinterpret_cast<uint8_t *>(a.getSection) = 0xcc;
+    Require(!LinuxKv64::Resolve(ranges, corrupted, &corruptDiag), "corrupted getSection accepted");
+    Require(std::strcmp(corruptDiag.failedStage, "read_config_calls") == 0, "expected read_config_calls failure stage");
+    *reinterpret_cast<uint8_t *>(a.getSection) = original;
+
+    original = *reinterpret_cast<uint8_t *>(a.findKey + 0x10);
+    // Corrupt the entire stack-alloc window in findKey so LooksLikeFindKey rejects it
+    std::vector<uint8_t> savedFind(0x30);
+    std::memcpy(savedFind.data(), reinterpret_cast<void *>(a.findKey), savedFind.size());
+    std::memset(reinterpret_cast<void *>(a.findKey), 0xcc, savedFind.size());
+    Require(!LinuxKv64::Resolve(ranges, corrupted, &corruptDiag), "corrupted findKey accepted");
+    Require(std::strcmp(corruptDiag.failedStage, "find_key4") == 0, "expected find_key4 failure stage");
+    std::memcpy(reinterpret_cast<void *>(a.findKey), savedFind.data(), savedFind.size());
+
     munmap(image, imageSize);
-    std::cout << "Steam image resolution and corrupted-setter rejection passed\n";
+    std::cout << "Steam image resolution and corruption-rejection checks passed\n";
 }

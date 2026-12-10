@@ -21,6 +21,9 @@ const char* CR_GetVersion() { return CR_VERSION_STRING; }
 #include <dlfcn.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <signal.h>
 #include <setjmp.h>
 #include <ucontext.h>
@@ -31,14 +34,18 @@ const char* CR_GetVersion() { return CR_VERSION_STRING; }
 #include <string>
 #include <cstdint>
 #include <pthread.h>
+#include <exception>
+#include <chrono>
 
 static VtableHook::VtableInfo g_vtableInfo{};
 static VtableHook::CloudEnabledHookInfo g_cloudEnabledInfo{};
 static std::atomic<bool> g_initialized{false};
-static std::atomic<bool> g_hookAttempted{false};
 static std::atomic<bool> g_logInitialized{false};
 static pthread_t g_initThread{};
-static std::atomic<bool> g_initThreadDone{false};
+static bool g_initThreadStarted = false;
+static bool g_hookCleanupPending = false;
+static bool g_disabledByKillSwitch = false;
+static std::atomic<bool> g_stopInit{false};
 
 // Raw diagnostic logging (survives even if C++ runtime is broken)
 
@@ -110,16 +117,28 @@ static void Notify(const char* msg, bool critical = false)
 {
     if (!NotificationsEnabled()) return;
 
+    const std::string cli = XdgDataHome() + "/CloudRedirect/cloud_redirect_cli";
+    // Double-fork so the short-lived notifier is reparented to init and never
+    // lingers as a zombie child inside Steam.
     pid_t pid = fork();
     if (pid == 0) {
-        // Child: exec notify-send and exit
-        if (critical)
-            execlp("notify-send", "notify-send", "-u", "critical", "CloudRedirect", msg, nullptr);
-        else
-            execlp("notify-send", "notify-send", "-t", "5000", "-u", "normal", "CloudRedirect", msg, nullptr);
-        _exit(1);
+        pid_t child = fork();
+        if (child == 0) {
+            if (critical)
+                execlp("notify-send", "notify-send", "-u", "critical", "CloudRedirect", msg, nullptr);
+            else
+                execlp("notify-send", "notify-send", "-t", "5000", "-u", "normal", "CloudRedirect", msg, nullptr);
+
+            // Steam Runtime ships libnotify but may omit notify-send.
+            execl(cli.c_str(), "cloud_redirect_cli", "--startup-notification",
+                  critical ? "critical" : "normal", msg, nullptr);
+            _exit(1);
+        }
+        _exit(0);
     }
-    // Parent: don't wait -- reap asynchronously via SIGCHLD (default ignore)
+    if (pid > 0) {
+        while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+    }
 }
 
 static std::string GetProcessName()
@@ -136,30 +155,94 @@ static std::string GetProcessName()
     return buf;
 }
 
+static std::string GetExeBasename()
+{
+    char buf[4096] = {};
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n <= 0) return {};
+    buf[n] = '\0';
+    const char* slash = strrchr(buf, '/');
+    return slash ? (slash + 1) : buf;
+}
+
+static bool IsSrtLauncherService(const std::string& exeName)
+{
+    static constexpr const char kSuffix[] = "srt-launcher-service";
+    constexpr size_t kSuffixLen = sizeof(kSuffix) - 1;
+    if (exeName.size() < kSuffixLen) return false;
+    if (exeName.compare(exeName.size() - kSuffixLen, kSuffixLen, kSuffix) != 0)
+        return false;
+    return exeName.size() == kSuffixLen || exeName[exeName.size() - kSuffixLen - 1] == '-';
+}
+
 static void CleanLdPreload()
 {
     char* preload = getenv("LD_PRELOAD");
     if (!preload) return;
 
+    Dl_info library{};
+    struct stat loaded{};
+    const bool haveIdentity = dladdr(reinterpret_cast<const void*>(&CleanLdPreload), &library) &&
+        library.dli_fname && stat(library.dli_fname, &loaded) == 0;
     std::string val(preload);
     std::string cleaned;
+    bool removed = false;
     size_t pos = 0;
     while (pos < val.size())
     {
         size_t sep = val.find_first_of(": ", pos);
         if (sep == std::string::npos) sep = val.size();
         std::string entry = val.substr(pos, sep - pos);
-        if (!entry.empty() && entry.find("cloud_redirect") == std::string::npos)
+        const size_t slash = entry.rfind('/');
+        const std::string base = (slash == std::string::npos) ? entry : entry.substr(slash + 1);
+        struct stat candidate{};
+        const bool isCloudRedirect = base == "cloud_redirect.so" ||
+            (haveIdentity && !entry.empty() && stat(entry.c_str(), &candidate) == 0 &&
+             candidate.st_dev == loaded.st_dev && candidate.st_ino == loaded.st_ino);
+        if (isCloudRedirect)
+        {
+            removed = true;
+        }
+        else if (!entry.empty())
         {
             if (!cleaned.empty()) cleaned += ':';
             cleaned += entry;
         }
         pos = sep + 1;
     }
+    if (!removed) return;
     if (cleaned.empty())
         unsetenv("LD_PRELOAD");
     else
         setenv("LD_PRELOAD", cleaned.c_str(), 1);
+}
+
+static bool RemoveInstalledHooks(bool drainPendingPlaytime)
+{
+    const auto start = std::chrono::steady_clock::now();
+    // Stop intercepting and unhook vtables first so no new calls can enter
+    // cloud_redirect.so while we drain in-flight callers and shut down storage.
+    CloudHooks::Disable();
+    bool removed = VtableHook::RemoveCloudEnabledHook(g_cloudEnabledInfo);
+    removed = VtableHook::RemoveHooks(g_vtableInfo) && removed;
+    const auto vtablesRemoved = std::chrono::steady_clock::now();
+    removed = CloudHooks::BeginShutdown(drainPendingPlaytime) && removed;
+    const auto hooksStopped = std::chrono::steady_clock::now();
+    if (CloudHooks::StorageInitialized()) {
+        CloudStorage::Shutdown();
+        HttpServer::Stop();
+    }
+    g_initialized.store(false, std::memory_order_release);
+    g_hookCleanupPending = !removed;
+    if (drainPendingPlaytime) {
+        using namespace std::chrono;
+        Log::Info("Shutdown pid=%d: vtable cleanup=%lld ms, hook drain=%lld ms, storage/HTTP=%lld ms",
+            getpid(),
+            static_cast<long long>(duration_cast<milliseconds>(vtablesRemoved - start).count()),
+            static_cast<long long>(duration_cast<milliseconds>(hooksStopped - vtablesRemoved).count()),
+            static_cast<long long>(duration_cast<milliseconds>(steady_clock::now() - hooksStopped).count()));
+    }
+    return removed;
 }
 
 static void DoInit()
@@ -172,6 +255,7 @@ static void DoInit()
     {
         std::string disablePath = XdgConfigHome() + "/CloudRedirect/disable";
         if (access(disablePath.c_str(), F_OK) == 0) {
+            g_disabledByKillSwitch = true;
             DebugLog("[CR] DoInit: kill-switch active (CloudRedirect/disable exists), aborting\n");
             Log::Warn("Kill-switch active, skipping all hooks");
             return;
@@ -189,6 +273,11 @@ static void DoInit()
     }
     Log::Info("steamclient.so base=%p size=0x%zx", (void*)steamBase, steamSize);
 
+    // The steamrt64 bootstrap execs Steam again inside pressure-vessel. Do not
+    // strip the preload in that launcher; only the process that loads the real
+    // steamclient may stop passing it to children.
+    CleanLdPreload();
+
     DebugLog("[CR] DoInit: finding transport vtable\n");
     void** vtable = VtableHook::FindTransportVtable(steamBase, steamSize);
     if (!vtable)
@@ -201,10 +290,29 @@ static void DoInit()
     Log::Info("Transport vtable at %p, slots: [5]=%p [7]=%p [8]=%p",
               (void*)vtable, vtable[5], vtable[7], vtable[8]);
 
+    // Resolve every mandatory ABI-dependent operation before modifying Steam.
+    // A partial port must not report success or intercept RPCs it cannot decode.
+    bool pbOk = CloudHooks::ResolveProtobufHelpers(reinterpret_cast<void*>(steamBase), steamSize);
+#if defined(__x86_64__)
+    if (!pbOk || !SteamKvInjector::Init()) {
+        Log::Error("Init failed: required protobuf/KV ABI could not be resolved; no hooks installed");
+        Notify("Incompatible Steam client - hooks disabled", true);
+        return;
+    }
+
+#else
+    if (!pbOk)
+        Log::Error("Protobuf helpers not fully resolved -- cloud RPCs may fail");
+#endif
+
+    if (g_stopInit.load(std::memory_order_acquire))
+        return;
+
     DebugLog("[CR] DoInit: saving originals\n");
     CloudHooks::SetOriginals(vtable[5], vtable[7], vtable[8]);
 
     DebugLog("[CR] DoInit: installing transport hooks\n");
+    g_hookCleanupPending = true;
     if (!VtableHook::InstallHooks(vtable, g_vtableInfo))
     {
         DebugLog("[CR] DoInit: FAILED - hook installation failed\n");
@@ -219,26 +327,25 @@ static void DoInit()
     {
         if (VtableHook::InstallCloudEnabledHook(rsVtable, g_cloudEnabledInfo))
         {
-            CloudHooks::SetOriginalIsCloudEnabled(g_cloudEnabledInfo.origSlot);
             Log::Info("IsCloudEnabledForApp hook installed");
         }
-        else
+        else {
             Log::Warn("IsCloudEnabledForApp hook install failed (cloud toggle may not work)");
+            if (g_cloudEnabledInfo.vtable) return;
+        }
     }
     else
         Log::Warn("CUserRemoteStorage vtable not found (cloud toggle may not work)");
-
-    DebugLog("[CR] DoInit: resolving protobuf helpers\n");
-    bool pbOk = CloudHooks::ResolveProtobufHelpers(reinterpret_cast<void*>(steamBase), steamSize);
-    if (!pbOk)
-        Log::Error("Protobuf helpers not fully resolved -- cloud RPCs may fail");
 
     // Observe outbound CMsgClientGamesPlayed to track namespace-app playtime.
     // Skipped entirely when stats_sync_enabled=false in config.json -- avoids
     // patching steamclient.so when the user doesn't want stats/achievements.
     if (pbOk && StatsSyncEnabled())
     {
-        CloudHooks::InstallGamesPlayedObserver(steamBase, steamSize);
+        if (!CloudHooks::InstallGamesPlayedObserver(steamBase, steamSize)) {
+            Log::Error("Optional observer rollback failed; aborting initialization");
+            return;
+        }
     }
     else if (pbOk)
     {
@@ -252,25 +359,54 @@ static void DoInit()
             LegacyMetadataCleanup::PruneSteamUserdata(steamPath);
     }
 
-    DebugLog("[CR] DoInit: initializing KV injector\n");
+#if !defined(__x86_64__)
     SteamKvInjector::Init();
+#endif
 
+    if (g_stopInit.load(std::memory_order_acquire))
+        return;
+    CloudHooks::Enable();
     g_initialized.store(true, std::memory_order_release);
     DebugLog("[CR] DoInit: SUCCESS\n");
-    Log::Info("CloudRedirect initialized successfully (all hooks active)");
+    Log::Info("CloudRedirect initialized successfully (cloud save hooks active; optional observers reported above)");
     Notify("Loaded successfully");
 }
 
 
 
+// Only DeferredInitThread scans steamclient. Identify it by kernel TID rather
+// than thread_local so a signal on another Steam thread never invokes dynamic
+// TLS (__tls_get_addr) inside a signal handler.
 static sigjmp_buf g_crashJmpBuf;
-static volatile sig_atomic_t g_inScan = 0;
+static std::atomic<pid_t> g_scanTid{0};
+static struct sigaction g_prevSegv{};
+static struct sigaction g_prevBus{};
 
-static void ScanCrashHandler(int sig)
+static pid_t CurrentTid()
 {
-    if (g_inScan)
+    return static_cast<pid_t>(syscall(SYS_gettid));
+}
+
+static void ScanCrashHandler(int sig, siginfo_t* info, void* ctx)
+{
+    if (g_scanTid.load(std::memory_order_acquire) == CurrentTid())
         siglongjmp(g_crashJmpBuf, 1);
-    // Not our crash -- SA_RESETHAND already restored default, just re-raise
+
+    const struct sigaction& prev = (sig == SIGBUS) ? g_prevBus : g_prevSegv;
+    if ((prev.sa_flags & SA_SIGINFO) && prev.sa_sigaction) {
+        prev.sa_sigaction(sig, info, ctx);
+        return;
+    }
+    if (prev.sa_handler == SIG_IGN)
+        return;
+    if (prev.sa_handler != SIG_DFL && prev.sa_handler != nullptr) {
+        prev.sa_handler(sig);
+        return;
+    }
+    struct sigaction dfl{};
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    sigaction(sig, &dfl, nullptr);
     raise(sig);
 }
 
@@ -534,44 +670,83 @@ static bool SteamclientMapped()
     return found;
 }
 
+static void RestoreScanHandler(int sig, const struct sigaction& prev)
+{
+    struct sigaction current{};
+    if (sigaction(sig, nullptr, &current) == 0 &&
+        (current.sa_flags & SA_SIGINFO) &&
+        current.sa_sigaction == ScanCrashHandler) {
+        sigaction(sig, &prev, nullptr);
+    }
+}
+
 static void* DeferredInitThread(void*)
 {
     // Poll for steamclient.so -- under LD_PRELOAD we load before Steam has
     // mapped steamclient, so a fixed delay is insufficient.
     DebugLog("[CR] DeferredInit: waiting for steamclient.so\n");
-    for (int i = 0; i < 20; i++) {  // up to 10 seconds
-        if (SteamclientMapped()) break;
-        usleep(500000);
+    for (int i = 0; !SteamclientMapped(); ++i) {
+        if (g_stopInit.load(std::memory_order_acquire))
+            return nullptr;
+        // 3s at 100ms, then 27s at 250ms (~30s total) for slow cold boots/updates.
+        if (i == 138) {
+            DebugLog("[CR] DeferredInit: launcher process has no steamclient; leaving preload for runtime child\n");
+            return nullptr;
+        }
+        usleep(i < 30 ? 100000 : 250000);
     }
+    if (g_stopInit.load(std::memory_order_acquire))
+        return nullptr;
     DebugLog("[CR] DeferredInit: starting\n");
 
-    // Install crash guard so a bad memory read aborts correctly
-    struct sigaction sa = {}, old_segv = {}, old_bus = {};
-    sa.sa_handler = ScanCrashHandler;
+    // Install crash guard so a bad memory read aborts init without taking Steam down.
+    struct sigaction sa{};
+    sa.sa_sigaction = ScanCrashHandler;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_RESETHAND;  // Reset to default on signal (async-signal-safe)
-    sigaction(SIGSEGV, &sa, &old_segv);
-    sigaction(SIGBUS, &sa, &old_bus);
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, &g_prevSegv);
+    sigaction(SIGBUS, &sa, &g_prevBus);
 
-    g_inScan = 1;
-    if (sigsetjmp(g_crashJmpBuf, 1) == 0) {
-        DoInit();
-    } else {
-        DebugLog("[CR] DeferredInit: CRASHED during init, aborting safely\n");
-        Log::Error("Caught signal during init - incompatible steamclient? Hooks NOT installed.");
-        Notify("Crashed during init - hooks disabled", true);
+    bool failed = false;
+    g_disabledByKillSwitch = false;
+    try {
+        if (sigsetjmp(g_crashJmpBuf, 1) == 0) {
+            g_scanTid.store(CurrentTid(), std::memory_order_release);
+            DoInit();
+        } else {
+            DebugLog("[CR] DeferredInit: signal during init\n");
+            Log::Error("Caught signal during initialization");
+            failed = true;
+        }
+    } catch (const std::exception& error) {
+        Log::Error("Initialization failed: %s", error.what());
+        failed = true;
+    } catch (...) {
+        Log::Error("Initialization failed with an unknown exception");
+        failed = true;
     }
-    g_inScan = 0;
+    g_scanTid.store(0, std::memory_order_release);
+    if (failed)
+        g_initialized.store(false, std::memory_order_release);
 
-    // Restore original handlers and install crash dump handler if init succeeded
-    sigaction(SIGSEGV, &old_segv, nullptr);
-    sigaction(SIGBUS, &old_bus, nullptr);
+    RestoreScanHandler(SIGSEGV, g_prevSegv);
+    RestoreScanHandler(SIGBUS, g_prevBus);
+
+    if (g_disabledByKillSwitch)
+        return nullptr;
 
     if (g_initialized.load(std::memory_order_acquire)) {
         InstallCrashDumpHandler();
+    } else {
+        if (RemoveInstalledHooks(false)) {
+            Log::Warn("Initialization incomplete; hooks removed and page permissions restored");
+            if (failed) Notify("Initialization failed - hooks removed", true);
+        } else {
+            Log::Error("Initialization incomplete; hook rollback failed, interception disabled");
+            Notify("Initialization failed - rollback incomplete, restart Steam", true);
+        }
     }
 
-    g_initThreadDone.store(true, std::memory_order_release);
     return nullptr;
 }
 
@@ -580,58 +755,57 @@ static void* DeferredInitThread(void*)
 __attribute__((constructor))
 static void OnLoad()
 {
+    // The host-side srt-launcher-service runs alongside pressure-vessel to
+    // spawn games and desktop helpers. Strip our preload synchronously before
+    // main() so child games never inherit cloud_redirect.so.
+    if (IsSrtLauncherService(GetExeBasename())) {
+        CleanLdPreload();
+        return;
+    }
+
     std::string proc = GetProcessName();
     if (proc != "steam" && !SteamclientMapped())
         return;
 
-    // Clean ourselves from LD_PRELOAD so child processes don't inherit us
-    CleanLdPreload();
+    // Inside pressure-vessel, pv-adverb has already handed off to the real
+    // Steam client. Strip our preload before main() spawns steamwebhelper or
+    // child tools; outer bootstrap launchers keep LD_PRELOAD for pv-adverb.
+    const char* container = getenv("container");
+    if (proc == "steam" && container && strcmp(container, "pressure-vessel") == 0)
+        CleanLdPreload();
 
     EnsureLogInit();
     DebugLog("[CR] OnLoad: target process (steam), spawning deferred init thread\n");
     Log::Info("cloud_redirect.so active in process 'steam' (pid=%d)", getpid());
 
-    bool expected = false;
-    if (g_hookAttempted.compare_exchange_strong(expected, true))
-    {
-        if (pthread_create(&g_initThread, nullptr, DeferredInitThread, nullptr) != 0) {
-            DebugLog("[CR] OnLoad: FAILED to create init thread\n");
-            g_initThreadDone.store(true, std::memory_order_release);
-        }
-    }
+    g_initThreadStarted = pthread_create(&g_initThread, nullptr, DeferredInitThread, nullptr) == 0;
+    if (!g_initThreadStarted)
+        DebugLog("[CR] OnLoad: FAILED to create init thread\n");
 }
 
 __attribute__((destructor))
 static void OnUnload()
 {
-    DebugLog("[CR] OnUnload: shutting down\n");
-
-    // Wait for the init thread to finish so we don't unmap code it's executing.
-    // The thread runs for ~2s (usleep) + init time, so this is bounded.
-    if (g_hookAttempted.load(std::memory_order_acquire)) {
-        if (!g_initThreadDone.load(std::memory_order_acquire)) {
-            DebugLog("[CR] OnUnload: waiting for init thread\n");
-            pthread_join(g_initThread, nullptr);
-        }
+    // A launcher can exit without mapping steamclient. Cancel its poll before
+    // joining, so exit does not wait for the full bootstrap timeout.
+    if (g_initThreadStarted) {
+        g_stopInit.store(true, std::memory_order_release);
+        pthread_join(g_initThread, nullptr);
+        g_initThreadStarted = false;
     }
 
-    // No-op (sync-icon state writer was never wired up); kept for contract.
-    CloudIntercept::FlushPendingSyncStates();
-
-    // Shut down cloud storage (signals workers, drains queue with timeout)
-    CloudStorage::Shutdown();
-
-    // Stop the HTTP server (joins accept + client threads)
-    HttpServer::Stop();
-
-    if (g_initialized.load(std::memory_order_acquire))
+    const bool initialized = g_initialized.load(std::memory_order_acquire);
+    if (initialized || g_hookCleanupPending)
     {
-        CloudHooks::BeginShutdown();
-        VtableHook::RemoveHooks(g_vtableInfo);
-        VtableHook::RemoveCloudEnabledHook(g_cloudEnabledInfo);
-        Log::Info("cloud_redirect.so unloaded");
+        if (initialized) CloudIntercept::FlushPendingSyncStates();
+        if (RemoveInstalledHooks(initialized))
+            Log::Info("cloud_redirect.so unloaded");
+        else
+            Log::Error("Hook cleanup incomplete during unload");
     }
-    if (g_debugFd >= 0)
+    if (g_debugFd >= 0) {
         close(g_debugFd);
+        g_debugFd = -1;
+    }
 }
 

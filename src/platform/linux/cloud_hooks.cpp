@@ -374,14 +374,6 @@ static const uint8_t* SerializeBodyTL(void* bodyObj, size_t* outLen) {
 }
 
 bool CloudHooks::InstallGamesPlayedObserver(uintptr_t steamclientBase, size_t steamclientSize) {
-#if defined(__x86_64__)
-    // Both optional observers below still describe i386 structures and emit
-    // i386 detours. Cloud RPCs use the independently resolved SysV helpers.
-    (void)steamclientBase;
-    (void)steamclientSize;
-    LOG("[GamesPlayed] x86-64 playtime observers disabled (legacy i386 ABI)");
-    return true;
-#else
     if (!g_serializeToArray) {
         LOG("[GamesPlayed] serializer not resolved -- playtime tracking disabled");
         return true;
@@ -397,8 +389,6 @@ bool CloudHooks::InstallGamesPlayedObserver(uintptr_t steamclientBase, size_t st
         !LivePlaytime::InstallUserCapture() && !LivePlaytime::RemoveUserCapture())
         return false;
     return true;
-
-#endif
 }
 
 static std::optional<CloudIntercept::RpcResult> DispatchCloudRpc(

@@ -534,6 +534,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8
     target_include_directories(linux_kv64_resolver_tests PRIVATE src/platform/linux)
     add_test(NAME linux_kv64_resolver_tests COMMAND linux_kv64_resolver_tests)
 
+    add_executable(linux_stats64_resolver_tests tests/linux_stats64_resolver_tests.cpp)
+    target_include_directories(linux_stats64_resolver_tests PRIVATE src/platform/linux)
+    add_test(NAME linux_stats64_resolver_tests COMMAND linux_stats64_resolver_tests)
+
     add_executable(linux_kv_tree_tests tests/linux_kv_tree_tests.cpp
         src/platform/linux/vtable_hook.cpp src/platform/linux/log.cpp)
     target_include_directories(linux_kv_tree_tests PRIVATE src/common src/platform/linux)

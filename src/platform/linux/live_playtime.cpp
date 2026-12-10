@@ -1,6 +1,10 @@
 #include "live_playtime.h"
 #include "log.h"
 #include "memory_protection.h"
+#if defined(__x86_64__)
+#include "stats_resolver64.h"
+#include "vtable_hook.h"
+#endif
 
 #include <atomic>
 #include <cstring>
@@ -9,20 +13,373 @@
 #include <mutex>
 #include <queue>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 namespace LivePlaytime {
 
 #if defined(__x86_64__)
-// Live playtime injection targets the 32-bit CUser/CProtoBufMsg ABI.
-// Stub out on x86-64 to match GamesPlayedHook and avoid compiling dead i386 detours.
-bool Resolve(uintptr_t, size_t, ParseFromArrayFn) { return false; }
-bool InstallUserCapture() { return false; }
-bool RemoveUserCapture() { return true; }
-bool Ready() { return false; }
-void Apply(const std::vector<uint8_t>&) {}
-void Queue(const std::vector<uint8_t>&) {}
-void DrainOnNetThread() {}
+using WriterFn  = int (*)(void* pUser, void* games, int count);
+using MsgCtorFn = void (*)(void* self, int emsg, int flags);
+using MsgInitFn = void (*)(void* self);
+using MsgDtorFn = void (*)(void* self);
+
+static constexpr size_t kJumpPatchLen64 = 14; // ff 25 00 00 00 00 <u64>
+static constexpr size_t kWrapQwords64   = 16; // 128 bytes (CProtoBufMsgBase is 0x50 bytes)
+
+static ParseFromArrayFn g_parseFromArray = nullptr;
+static MsgCtorFn g_msgCtor = nullptr;
+static MsgInitFn g_msgInit = nullptr;
+static MsgDtorFn g_msgDtor = nullptr;
+static uintptr_t g_respWrapperVt = 0;
+static uintptr_t g_respDescriptor = 0;
+static size_t    g_offBody = 0;
+static size_t    g_respGamesArrayOff = 0;
+static size_t    g_respGamesCountOff = 0;
+static size_t    g_respGamesElemSkip = 0;
+
+static std::atomic<uintptr_t> g_pUser{0};
+static std::atomic<bool> g_captureInstalled{false};
+static std::atomic<bool> g_shuttingDown{false};
+static std::atomic<int>  g_inFlight{0};
+
+static uint8_t* g_writerStart = nullptr;
+static size_t   g_writerPrologueLen = 0;
+static uint8_t* g_hookPoint = nullptr;
+static uint8_t  g_savedBytes[32];
+static size_t   g_savedLen = 0;
+static MemoryProtection g_protection;
+static uint8_t* g_trampoline = nullptr;
+
+// Thread-scoped crash guard: a layout mismatch in the parse/writer calls faults
+// to SIGSEGV on the current thread; convert it to a skipped update instead of a crash
+// without catching faults from unrelated Steam threads.
+static sigjmp_buf g_jmp;
+static std::atomic<pid_t> g_inCallTid{0};
+static struct sigaction g_prevSegv{};
+static struct sigaction g_prevBus{};
+
+static pid_t CurrentTid64() {
+    return static_cast<pid_t>(syscall(SYS_gettid));
+}
+
+static void CrashHandler64(int sig, siginfo_t* info, void* ctx) {
+    if (g_inCallTid.load(std::memory_order_acquire) == CurrentTid64())
+        siglongjmp(g_jmp, sig);
+
+    const struct sigaction& prev = (sig == SIGBUS) ? g_prevBus : g_prevSegv;
+    if ((prev.sa_flags & SA_SIGINFO) && prev.sa_sigaction) {
+        prev.sa_sigaction(sig, info, ctx);
+        return;
+    }
+    if (prev.sa_handler == SIG_IGN) return;
+    if (prev.sa_handler != SIG_DFL && prev.sa_handler != nullptr) {
+        prev.sa_handler(sig);
+        return;
+    }
+    struct sigaction dfl{};
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    sigaction(sig, &dfl, nullptr);
+    raise(sig);
+}
+
+class CallGuard64 {
+public:
+    CallGuard64() {
+        struct sigaction sa{};
+        sa.sa_sigaction = CrashHandler64;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = SA_SIGINFO;
+        sigaction(SIGSEGV, &sa, &g_prevSegv);
+        sigaction(SIGBUS, &sa, &g_prevBus);
+        g_inCallTid.store(CurrentTid64(), std::memory_order_release);
+    }
+    ~CallGuard64() {
+        g_inCallTid.store(0, std::memory_order_release);
+        sigaction(SIGSEGV, &g_prevSegv, nullptr);
+        sigaction(SIGBUS, &g_prevBus, nullptr);
+    }
+};
+
+extern "C" void LivePlaytime_CaptureUser64(void* pUser) {
+    g_inFlight.fetch_add(1, std::memory_order_acquire);
+    if (!g_shuttingDown.load(std::memory_order_acquire) && pUser) {
+        uintptr_t addr = reinterpret_cast<uintptr_t>(pUser);
+        uintptr_t prev = g_pUser.exchange(addr, std::memory_order_acq_rel);
+        if (prev != addr) {
+            LOG("[Stats] Captured CUser=%p for live playtime updates", pUser);
+        }
+    }
+    g_inFlight.fetch_sub(1, std::memory_order_release);
+}
+
+static bool BuildTrampoline64(uint8_t* funcStart, size_t stolenLen) {
+    if (stolenLen < kJumpPatchLen64 || stolenLen > sizeof(g_savedBytes)) return false;
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0) return false;
+
+    uint8_t* mem = static_cast<uint8_t*>(
+        mmap(nullptr, static_cast<size_t>(ps), PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    if (mem == MAP_FAILED) return false;
+
+    uint8_t* p = mem;
+    auto emit = [&](std::initializer_list<uint8_t> b) { for (uint8_t x : b) *p++ = x; };
+    auto emit64 = [&](uint64_t v) { std::memcpy(p, &v, sizeof(v)); p += sizeof(v); };
+
+    emit({0x57, 0x56, 0x52, 0x51, 0x41, 0x50, 0x41, 0x51, 0x50}); // push rdi,rsi,rdx,rcx,r8,r9,rax
+    emit({0x48, 0xB8}); emit64(reinterpret_cast<uint64_t>(&LivePlaytime_CaptureUser64));
+    emit({0xFF, 0xD0});                                           // call rax
+    emit({0x58, 0x41, 0x59, 0x41, 0x58, 0x59, 0x5A, 0x5E, 0x5F}); // pop rax,r9,r8,rcx,rdx,rsi,rdi
+
+    std::memcpy(p, funcStart, stolenLen);
+    p += stolenLen;
+
+    emit({0xFF, 0x25, 0x00, 0x00, 0x00, 0x00});                   // jmp qword ptr [rip+0]
+    emit64(reinterpret_cast<uint64_t>(funcStart + stolenLen));
+
+    __builtin___clear_cache(reinterpret_cast<char*>(mem), reinterpret_cast<char*>(p));
+    if (mprotect(mem, static_cast<size_t>(ps), PROT_READ | PROT_EXEC) != 0) {
+        munmap(mem, static_cast<size_t>(ps));
+        return false;
+    }
+
+    g_trampoline = mem;
+    return true;
+}
+
+static std::vector<LinuxStats64::Range> BuildSteamRanges64(uintptr_t base, size_t size) {
+    std::vector<LinuxStats64::Range> ranges;
+    uintptr_t cachedBase = 0;
+    size_t cachedSize = 0;
+    std::vector<VtableHook::MappedRange> mapped;
+    if (VtableHook::GetCachedSteamclient(cachedBase, cachedSize, mapped) &&
+        cachedBase == base && !mapped.empty()) {
+        ranges.reserve(mapped.size());
+        for (const auto& r : mapped)
+            ranges.push_back({r.start, r.end, r.executable, r.writable});
+        return ranges;
+    }
+    if (base && size) {
+        ranges.push_back({base, base + size, true, false});
+        ranges.push_back({base, base + size, false, false});
+    }
+    return ranges;
+}
+
+bool Resolve(uintptr_t base, size_t size, ParseFromArrayFn parse) {
+    g_parseFromArray = parse;
+    g_writerStart = nullptr;
+    g_writerPrologueLen = 0;
+    g_msgCtor = nullptr;
+    g_msgInit = nullptr;
+    g_msgDtor = nullptr;
+    g_respWrapperVt = 0;
+    g_respDescriptor = 0;
+    g_offBody = 0;
+    g_respGamesArrayOff = 0;
+    g_respGamesCountOff = 0;
+    g_respGamesElemSkip = 0;
+
+    const auto ranges = BuildSteamRanges64(base, size);
+    LinuxStats64::LivePlaytimeResult res{};
+    LinuxStats64::Diagnostics diag{};
+    if (!LinuxStats64::ResolveLivePlaytime(ranges, res, &diag)) {
+        LOG("[Stats] LivePlaytime x86-64 resolve failed at stage=%s (xrefs=%zu) -- live UI updates disabled",
+            diag.failedStage, diag.lastPlayedXrefs);
+        return false;
+    }
+
+    void** wrapVt = VtableHook::FindVtableByRTTIName(
+        "12CProtoBufMsgI35CPlayer_GetLastPlayedTimes_ResponseE", base, size);
+    if (!wrapVt) {
+        LOG("[Stats] LivePlaytime x86-64: wrapper RTTI vtable not found -- live UI updates disabled");
+        return false;
+    }
+
+    void** rawVt = VtableHook::FindVtableByRTTIName(
+        "35CPlayer_GetLastPlayedTimes_Response", base, size);
+    if (!rawVt) {
+        LOG("[Stats] LivePlaytime x86-64: raw Response RTTI vtable not found -- live UI updates disabled");
+        return false;
+    }
+
+    void* desc = VtableHook::FindGlobalWithVtable(reinterpret_cast<void*>(rawVt), base, size);
+    if (!desc) {
+        LOG("[Stats] LivePlaytime x86-64: Response descriptor not found -- live UI updates disabled");
+        return false;
+    }
+
+    g_writerStart = reinterpret_cast<uint8_t*>(res.playtimeWriter);
+    g_writerPrologueLen = res.writerPrologueLen;
+    g_msgCtor = reinterpret_cast<MsgCtorFn>(res.msgCtor);
+    g_msgInit = reinterpret_cast<MsgInitFn>(res.msgInit);
+    g_msgDtor = reinterpret_cast<MsgDtorFn>(res.msgDtor);
+    g_respWrapperVt = reinterpret_cast<uintptr_t>(wrapVt);
+    g_respDescriptor = reinterpret_cast<uintptr_t>(desc);
+    g_offBody = res.offBody;
+    g_respGamesArrayOff = res.respGamesArrayOff;
+    g_respGamesCountOff = res.respGamesCountOff;
+    g_respGamesElemSkip = res.respGamesElemSkip;
+
+    LOG("[Stats] LivePlaytime x86-64 resolved: writer=%p(pro=%zu) ctor=%p init=%p dtor=%p "
+        "wrapVt=%p desc=%p bodyOff=0x%zx arrOff=0x%zx cntOff=0x%zx skip=%zu",
+        g_writerStart, g_writerPrologueLen,
+        reinterpret_cast<void*>(res.msgCtor),
+        reinterpret_cast<void*>(res.msgInit),
+        reinterpret_cast<void*>(res.msgDtor),
+        wrapVt, desc, g_offBody, g_respGamesArrayOff, g_respGamesCountOff, g_respGamesElemSkip);
+    return true;
+}
+
+bool InstallUserCapture() {
+    if (!g_writerStart || g_writerPrologueLen < kJumpPatchLen64 ||
+        g_writerPrologueLen > sizeof(g_savedBytes))
+        return false;
+
+    bool expected = false;
+    if (!g_captureInstalled.compare_exchange_strong(expected, true)) return true;
+
+    g_shuttingDown.store(false, std::memory_order_release);
+    g_hookPoint = g_writerStart;
+    g_savedLen = g_writerPrologueLen;
+    std::memcpy(g_savedBytes, g_hookPoint, g_savedLen);
+
+    if (!BuildTrampoline64(g_hookPoint, g_savedLen)) {
+        g_captureInstalled.store(false, std::memory_order_release);
+        return false;
+    }
+    if (!g_protection.Capture(g_hookPoint, g_savedLen) || !g_protection.MakeWritable()) {
+        RemoveUserCapture();
+        return false;
+    }
+
+    uint8_t patch[sizeof(g_savedBytes)];
+    patch[0] = 0xFF; patch[1] = 0x25;
+    patch[2] = 0x00; patch[3] = 0x00; patch[4] = 0x00; patch[5] = 0x00;
+    uint64_t dst = reinterpret_cast<uint64_t>(g_trampoline);
+    std::memcpy(patch + 6, &dst, sizeof(dst));
+    for (size_t i = kJumpPatchLen64; i < g_savedLen; ++i) patch[i] = 0x90;
+
+    std::memcpy(g_hookPoint, patch, g_savedLen);
+    __builtin___clear_cache(reinterpret_cast<char*>(g_hookPoint),
+                            reinterpret_cast<char*>(g_hookPoint + g_savedLen));
+    if (!g_protection.Restore()) {
+        RemoveUserCapture();
+        return false;
+    }
+    LOG("[Stats] LivePlaytime x86-64 CUser-capture detour installed at %p (stolen=%zu) -> %p",
+        g_hookPoint, g_savedLen, g_trampoline);
+    return true;
+}
+
+bool RemoveUserCapture() {
+    if (!g_captureInstalled.load(std::memory_order_acquire)) return true;
+    g_shuttingDown.store(true, std::memory_order_release);
+
+    if (g_protection.count) {
+        if (!g_protection.MakeWritable()) {
+            if (errno == ENOMEM && g_protection.AllPagesUnmapped()) {
+                g_protection = {};
+                g_captureInstalled.store(false, std::memory_order_release);
+                return true;
+            }
+            return false;
+        }
+        std::memcpy(g_hookPoint, g_savedBytes, g_savedLen);
+        __builtin___clear_cache(reinterpret_cast<char*>(g_hookPoint),
+                                reinterpret_cast<char*>(g_hookPoint + g_savedLen));
+        if (!g_protection.Restore()) return false;
+    }
+    for (int i = 0; i < 300 && g_inFlight.load(std::memory_order_acquire) > 0; ++i)
+        usleep(10000); // up to 3s
+
+    g_protection = {};
+    g_hookPoint = nullptr;
+    g_savedLen = 0;
+    g_captureInstalled.store(false, std::memory_order_release);
+    return true;
+}
+
+bool Ready() {
+    return g_writerStart && g_msgCtor && g_msgInit && g_msgDtor &&
+           g_respWrapperVt && g_respDescriptor && g_parseFromArray &&
+           g_offBody && g_respGamesArrayOff && g_respGamesCountOff && g_respGamesElemSkip &&
+           g_pUser.load(std::memory_order_acquire) != 0;
+}
+
+void Apply(const std::vector<uint8_t>& respBody) {
+    if (respBody.empty() || !Ready()) return;
+    void* pUser = reinterpret_cast<void*>(g_pUser.load(std::memory_order_acquire));
+
+    alignas(16) uint64_t wrapper[kWrapQwords64] = {};
+
+    CallGuard64 guard;
+    if (sigsetjmp(g_jmp, 1) != 0) {
+        LOG("[Stats] LivePlaytime::Apply crashed in steamclient call -- skipped");
+        return;
+    }
+
+    g_msgCtor(wrapper, 0, 0);
+    wrapper[0] = g_respWrapperVt;
+    wrapper[1] = g_respDescriptor;
+    g_msgInit(wrapper);
+
+    void* inner = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(wrapper) + g_offBody);
+    if (!inner) {
+        LOG("[Stats] LivePlaytime::Apply: inner body alloc failed");
+        wrapper[0] = g_respWrapperVt;
+        g_msgDtor(wrapper);
+        return;
+    }
+
+    if (!g_parseFromArray(inner, respBody.data(), static_cast<int>(respBody.size()))) {
+        LOG("[Stats] LivePlaytime::Apply: ParseFromArray failed (%zu bytes)", respBody.size());
+        wrapper[0] = g_respWrapperVt;
+        g_msgDtor(wrapper);
+        return;
+    }
+
+    const auto* innerBytes = static_cast<const uint8_t*>(inner);
+    const uintptr_t arrayBase = *reinterpret_cast<const uintptr_t*>(innerBytes + g_respGamesArrayOff);
+    const int32_t count = *reinterpret_cast<const int32_t*>(innerBytes + g_respGamesCountOff);
+    const uintptr_t games = arrayBase ? (arrayBase + g_respGamesElemSkip) : 0;
+
+    if (games && count > 0) {
+        auto writer = reinterpret_cast<WriterFn>(g_writerStart);
+        writer(pUser, reinterpret_cast<void*>(games), count);
+        LOG("[Stats] LivePlaytime::Apply: pushed %d game(s) to live client map", count);
+    } else {
+        LOG("[Stats] LivePlaytime::Apply: no games parsed (count=%d)", count);
+    }
+
+    wrapper[0] = g_respWrapperVt;
+    g_msgDtor(wrapper);
+}
+
+static std::queue<std::vector<uint8_t>> g_queue;
+static std::mutex g_queueMutex;
+
+void Queue(const std::vector<uint8_t>& respBody) {
+    if (respBody.empty()) return;
+    std::lock_guard<std::mutex> lock(g_queueMutex);
+    g_queue.push(respBody);
+}
+
+void DrainOnNetThread() {
+    if (!Ready()) return;
+    std::vector<std::vector<uint8_t>> batch;
+    {
+        std::lock_guard<std::mutex> lock(g_queueMutex);
+        while (!g_queue.empty()) {
+            batch.push_back(std::move(g_queue.front()));
+            g_queue.pop();
+        }
+    }
+    for (auto& body : batch)
+        Apply(body);
+}
 #else
 
 // Resolved steamclient.so entry points (file offsets from IDA, base added at

@@ -1,8 +1,10 @@
 #include "backend.h"
 #include "utils.h"
+#include "native_binary.h"
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QSaveFile>
 #include <QDirIterator>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -116,7 +118,7 @@ void Backend::detectSteamPath()
 
     m_deployed = false;
     QString crPath = crDataDir() + "/cloud_redirect.so";
-    m_deployed = QFile::exists(crPath);
+    m_deployed = NativeBinary::compatible(crPath, xdgDataHome() + "/SLSsteam/SLSsteam.so");
 
     // Parse account ID from loginusers.vdf (MostRecent > AutoLogin > Timestamp)
     QString loginUsersPath = m_steamPath + "/config/loginusers.vdf";
@@ -2167,47 +2169,77 @@ QVariantMap Backend::checkProviderCredentials(const QString &provider) const
     return out;
 }
 
-// Locate the deployed CLI (crDataDir()/cloud_redirect_cli). It's a 32-bit
+// Locate the deployed CLI (crDataDir()/cloud_redirect_cli). It matches the injected library's architecture and is a
 // binary run on the host via flatpak-spawn, so resolve the host path.
 QString Backend::cliExecutablePath() const
 {
-    QString deployed = crDataDir() + "/cloud_redirect_cli";
-    if (QFile::exists(deployed))
+    const int deployedSoArch = NativeBinary::architecture(crDataDir() + "/cloud_redirect.so");
+    const int targetArch = deployedSoArch != 0
+        ? deployedSoArch
+        : NativeBinary::architecture(xdgDataHome() + "/SLSsteam/SLSsteam.so");
+
+    auto compatibleCli = [targetArch](const QString &path, bool requireExecutable) {
+        const QFileInfo info(path);
+        if (!info.isFile() || (requireExecutable && !info.isExecutable()))
+            return false;
+        const int arch = NativeBinary::architecture(path);
+        return arch != 0 && (targetArch == 0 || arch == targetArch);
+    };
+
+    const QString deployed = crDataDir() + "/cloud_redirect_cli";
+    if (compatibleCli(deployed, true))
         return deployed;
 
-    // Not deployed; outside a flatpak, try local candidates.
+    const QString bundledEnv = qEnvironmentVariable("CR_BUNDLED_CLI");
+    const QStringList bundledCandidates = {
+        bundledEnv,
+        QCoreApplication::applicationDirPath() + "/cloud_redirect_cli",
+        QStringLiteral("/app/share/cloud_redirect/cloud_redirect_cli"),
+    };
+
+    // Outside Flatpak, allow running directly from local candidates before copying.
     if (!inFlatpak()) {
-        const QString bundledEnv = qEnvironmentVariable("CR_BUNDLED_CLI");
-        if (!bundledEnv.isEmpty() && QFile::exists(bundledEnv))
+        if (!bundledEnv.isEmpty() && compatibleCli(bundledEnv, true))
             return bundledEnv;
         const QStringList candidates = {
             QCoreApplication::applicationDirPath() + "/cloud_redirect_cli",
             xdgDataHome() + "/cloud_redirect/cloud_redirect_cli",
         };
         for (const QString &c : candidates) {
-            if (QFile::exists(c))
+            if (compatibleCli(c, true))
                 return c;
         }
     }
 
-    // Auto-deploy: if a bundled source exists, copy it to the data dir now.
+    // Auto-deploy a compatible bundled CLI atomically so broken or wrong-arch copies are replaced.
     QString source;
-    const QString bundledEnv = qEnvironmentVariable("CR_BUNDLED_CLI");
-    if (!bundledEnv.isEmpty() && QFile::exists(bundledEnv))
-        source = bundledEnv;
-    else if (QFile::exists(QCoreApplication::applicationDirPath() + "/cloud_redirect_cli"))
-        source = QCoreApplication::applicationDirPath() + "/cloud_redirect_cli";
-    else if (QFile::exists("/app/share/cloud_redirect/cloud_redirect_cli"))
-        source = "/app/share/cloud_redirect/cloud_redirect_cli";
+    for (const QString &c : bundledCandidates) {
+        if (!c.isEmpty() && compatibleCli(c, false)) {
+            source = c;
+            break;
+        }
+    }
 
-    if (!source.isEmpty()) {
-        QDir().mkpath(crDataDir());
-        if (QFile::copy(source, deployed)) {
-            QFile::setPermissions(deployed,
+    if (!source.isEmpty() && QDir().mkpath(crDataDir())) {
+        QFile input(source);
+        QSaveFile output(deployed);
+        if (input.open(QIODevice::ReadOnly) && output.open(QIODevice::WriteOnly)) {
+            bool ok = true;
+            while (!input.atEnd()) {
+                const QByteArray chunk = input.read(64 * 1024);
+                if (chunk.isEmpty() || output.write(chunk) != chunk.size()) {
+                    ok = false;
+                    break;
+                }
+            }
+            const auto permissions =
                 QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner |
                 QFileDevice::ReadGroup | QFileDevice::ExeGroup |
-                QFileDevice::ReadOther | QFileDevice::ExeOther);
-            return deployed;
+                QFileDevice::ReadOther | QFileDevice::ExeOther;
+            if (ok && input.error() == QFileDevice::NoError &&
+                output.setPermissions(permissions) && output.commit()) {
+                return deployed;
+            }
         }
     }
 

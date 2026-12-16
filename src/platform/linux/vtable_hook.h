@@ -2,9 +2,19 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <vector>
+#include "memory_protection.h"
 
 namespace VtableHook
 {
+    struct MappedRange
+    {
+        uintptr_t start;
+        uintptr_t end;
+        bool executable;
+        bool writable;
+    };
+
     // Resolved vtable state
     struct VtableInfo
     {
@@ -12,6 +22,7 @@ namespace VtableHook
         void*  origSlot5;           // BYieldingSendMessageAndGetReply
         void*  origSlot7;           // NotificationDirect
         void*  origSlot8;           // SyncSend2
+        MemoryProtection protection;
     };
 
     struct CloudEnabledHookInfo
@@ -19,11 +30,19 @@ namespace VtableHook
         void** vtable;
         void*  origSlot;
         size_t slotIndex;
+        MemoryProtection protection;
     };
+
+    // Copy readable process memory without dereferencing an untrusted pointer.
+    bool ReadMemory(const void* address, void* output, size_t size);
 
     // Find steamclient.so in memory via /proc/self/maps.
     // Returns base address, sets size. Returns 0 on failure.
     uintptr_t FindSteamclient(size_t& outSize);
+
+    // Return readable mappings clipped to steamclient.so from the last FindSteamclient().
+    bool GetCachedSteamclient(uintptr_t& outBase, size_t& outSize,
+                              std::vector<MappedRange>& outRanges);
 
     // Locate CClientUnifiedServiceTransport vtable via RTTI scan.
     // steamBase/steamSize from FindSteamclient().
@@ -50,6 +69,6 @@ namespace VtableHook
     bool InstallCloudEnabledHook(void** vtable, CloudEnabledHookInfo& info);
 
     // Restore original vtable slots.
-    void RemoveHooks(const VtableInfo& info);
-    void RemoveCloudEnabledHook(const CloudEnabledHookInfo& info);
+    bool RemoveHooks(VtableInfo& info);
+    bool RemoveCloudEnabledHook(CloudEnabledHookInfo& info);
 }

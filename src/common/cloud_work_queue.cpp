@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <ctime>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -18,14 +19,20 @@
 
 namespace CloudWorkQueue {
 
+struct WorkerSlot {
+    std::thread thread;
+    std::shared_ptr<std::atomic<bool>> exited;
+};
+
 static ICloudProvider*                     g_provider = nullptr;
 static std::atomic<bool>                  g_shuttingDown{false};
 
 static std::list<WorkItem>               g_workQueue;
 static std::mutex                        g_queueMutex;
 static std::condition_variable           g_queueCV;
+static std::condition_variable           g_workerExitCV;
 static std::unordered_map<std::string, std::list<WorkItem>::iterator> g_uploadIndex;
-static std::vector<std::thread>          g_workerThreads;
+static std::vector<WorkerSlot>           g_workerThreads;
 static std::atomic<bool>                 g_workerRunning{false};
 static std::atomic<int>                  g_activeWorkers{0};
 static std::unordered_map<std::string, int> g_activePaths;
@@ -88,7 +95,7 @@ static void EnsureDefaultReporter() {
 // Forward declarations for interdependencies
 static void OnCloudSuccess();
 static void OnCloudFailure(const char* operation, const std::string& path);
-static void WorkerLoop(int threadId);
+static void WorkerLoop(int threadId, std::shared_ptr<std::atomic<bool>> exited);
 static bool RequeueFromWorker(WorkItem item);
 static void RequeueFailedWorkForPrefixLocked(const std::string& prefix);
 static bool HasFailedWorkForPrefix(const std::string& prefix);
@@ -256,7 +263,18 @@ static void RequeueFailedWorkForPrefixLocked(const std::string& prefix) {
     }
 }
 
-static void WorkerLoop(int threadId) {
+static void WorkerLoop(int threadId, std::shared_ptr<std::atomic<bool>> exited) {
+    struct ExitGuard {
+        std::shared_ptr<std::atomic<bool>> flag;
+        ~ExitGuard() {
+            {
+                std::lock_guard<std::mutex> lk(g_queueMutex);
+                flag->store(true, std::memory_order_release);
+            }
+            g_workerExitCV.notify_all();
+        }
+    } exitGuard{std::move(exited)};
+
     LOG("[CloudStorage] Background worker %d started", threadId);
     int consecutiveFailures = 0;
     while (g_workerRunning) {
@@ -287,9 +305,9 @@ static void WorkerLoop(int threadId) {
                 } else {
                     g_queueCV.wait_until(lock, soonest);
                 }
-                if (!g_workerRunning && g_workQueue.empty()) break;
+                if (!g_workerRunning) break;
             }
-            if (!g_workerRunning && g_workQueue.empty()) break;
+            if (!g_workerRunning) break;
 
             auto workIt = std::find_if(g_workQueue.begin(), g_workQueue.end(),
                 [&](const WorkItem& queued) { return eligibleNow(queued); });
@@ -337,6 +355,18 @@ static void WorkerLoop(int threadId) {
                 g_drainCV.notify_all();
                 break;
             }
+        }
+
+        CloudStorage::InflightSyncScope inflight;
+        if (!inflight) {
+            std::lock_guard<std::mutex> lk(g_queueMutex);
+            auto it = g_activePaths.find(item.cloudPath);
+            if (it != g_activePaths.end() && --it->second <= 0) g_activePaths.erase(it);
+            if (item.bestEffort) ClearActiveBestEffortLocked(item.cloudPath);
+            if (item.type == WorkItem::Delete) ClearActiveDeleteLocked(item.cloudPath);
+            --g_activeWorkers;
+            g_drainCV.notify_all();
+            break;
         }
 
         std::string activePath = item.cloudPath;
@@ -651,10 +681,13 @@ void Init(ICloudProvider* provider) {
 void Init(ICloudProvider* provider, Reporter reporter) {
     // Reuse existing workers if still running.
     if (g_workerRunning.load()) {
-        g_workerRunning = false;
+        {
+            std::lock_guard<std::mutex> lock(g_queueMutex);
+            g_workerRunning = false;
+        }
         g_queueCV.notify_all();
-        for (auto& t : g_workerThreads) {
-            if (t.joinable()) t.join();
+        for (auto& w : g_workerThreads) {
+            if (w.thread.joinable()) w.thread.join();
         }
         g_workerThreads.clear();
     }
@@ -680,7 +713,8 @@ void Init(ICloudProvider* provider, Reporter reporter) {
         int workerCount = g_workerThreadCount.load();
         if (workerCount < 1) workerCount = 1;
         for (int i = 0; i < workerCount; ++i) {
-            g_workerThreads.emplace_back(WorkerLoop, i);
+            auto exited = std::make_shared<std::atomic<bool>>(false);
+            g_workerThreads.push_back(WorkerSlot{std::thread(WorkerLoop, i, exited), exited});
         }
         LOG("[CloudStorage] Started %d background worker threads", workerCount);
     }
@@ -703,45 +737,69 @@ void SetWorkerThreadCount(int count) {
 
 void Shutdown() {
     g_shuttingDown.store(true, std::memory_order_seq_cst);
-    g_workerRunning = false;
+    {
+        // Change the wait predicate under the same mutex used by the workers.
+        std::lock_guard<std::mutex> lock(g_queueMutex);
+        g_workerRunning = false;
+    }
     g_queueCV.notify_all();
 
-    // 5s bounded wait for workers; detach stragglers blocked on cloud I/O.
     auto joinDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    for (auto& t : g_workerThreads) {
-        if (!t.joinable()) continue;
+    bool detachedAny = false;
+#ifndef _WIN32
+    // Wait bounded for workers to exit; wedged I/O workers hold an
+    // InflightSyncScope so CloudStorage::Shutdown keeps g_provider alive.
+    {
+        std::unique_lock<std::mutex> lock(g_queueMutex);
+        g_workerExitCV.wait_until(lock, joinDeadline, [] {
+            for (const auto& w : g_workerThreads) {
+                if (!w.exited->load(std::memory_order_acquire))
+                    return false;
+            }
+            return true;
+        });
+    }
+#endif
+    for (auto& w : g_workerThreads) {
+        if (!w.thread.joinable()) continue;
+#ifdef _WIN32
         auto remaining = joinDeadline - std::chrono::steady_clock::now();
         if (remaining <= std::chrono::milliseconds(0)) {
             LOG("[CloudStorage] WorkQueue shutdown: detaching worker (join deadline exceeded)");
-            t.detach();
+            w.thread.detach();
+            detachedAny = true;
             continue;
         }
-#ifdef _WIN32
         DWORD waitMs = (DWORD)std::chrono::duration_cast<std::chrono::milliseconds>(remaining).count();
-        HANDLE h = t.native_handle();
+        HANDLE h = w.thread.native_handle();
         if (WaitForSingleObject(h, waitMs) == WAIT_TIMEOUT) {
             LOG("[CloudStorage] WorkQueue shutdown: detaching worker (join timed out after %lu ms)", waitMs);
-            t.detach();
+            w.thread.detach();
+            detachedAny = true;
         } else {
-            t.join();
+            w.thread.join();
         }
 #else
-        // No timed join on POSIX; best-effort sleep then join.
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        if (t.joinable()) {
-            t.join();
+        if (w.exited->load(std::memory_order_acquire)) {
+            w.thread.join();
+        } else {
+            LOG("[CloudStorage] WorkQueue shutdown: detaching worker (still blocked on cloud I/O after 5s)");
+            w.thread.detach();
+            detachedAny = true;
         }
 #endif
     }
     g_workerThreads.clear();
 
-    int spinCount = 0;
-    while (g_activeWorkers.load(std::memory_order_acquire) > 0) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        if (++spinCount > 500) { // 5 seconds max
-            LOG("[CloudStorage] WorkQueue shutdown: timed out waiting for %d active workers",
-                g_activeWorkers.load());
-            break;
+    if (!detachedAny) {
+        int spinCount = 0;
+        while (g_activeWorkers.load(std::memory_order_acquire) > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            if (++spinCount > 500) { // 5 seconds max
+                LOG("[CloudStorage] WorkQueue shutdown: timed out waiting for %d active workers",
+                    g_activeWorkers.load());
+                break;
+            }
         }
     }
 

@@ -96,13 +96,16 @@ void WaitForPendingPublish(uint32_t accountId, uint32_t appId) {
             gen = it->second.generation;
         }
         if (fut.valid()) {
-            // Runs on BMainLoop (BeginBatch handler); a hard fut.wait() here starved the
-            // frame watchdog while a prior batch's publish held its barrier. Pump the job
-            // coroutine instead, polling with wait_for(0). Degrades to a plain spin off Steam.
-            CoopYield::PumpUntil([&fut]() {
-                return fut.wait_for(std::chrono::seconds(0)) ==
-                       std::future_status::ready;
-            });
+            // Runs on BMainLoop (BeginBatch/GetChangelist) or bg threads (ReleaseCloudSession).
+            // Pump Steam's coroutine on BMainLoop; wait directly on background threads.
+            if (CoopYield::CanYieldCurrentThread()) {
+                CoopYield::PumpUntil([&fut]() {
+                    return fut.wait_for(std::chrono::seconds(0)) ==
+                           std::future_status::ready;
+                });
+            } else {
+                fut.wait();
+            }
         }
         {
             std::lock_guard<std::mutex> lk(g_pendingPublishMtx);
@@ -124,11 +127,27 @@ void NoteOwnClientId(uint64_t clientId) {
         g_ownClientId.store(clientId, std::memory_order_relaxed);
 }
 
+struct InflightServeEntry {
+    uint64_t generation = 0;
+    std::shared_future<StateFetchResult> fut;
+};
+std::mutex& g_serveInflightMtx = *new std::mutex();
+std::unordered_map<uint64_t, InflightServeEntry>& g_serveInflight =
+    *new std::unordered_map<uint64_t, InflightServeEntry>();
+uint64_t g_serveInflightGen = 0;
+
 // Drop the cached entry for an app. Called on every local state mutation so a
 // stale snapshot can never outlive a change CR itself made.
 static void InvalidateServeCache(uint32_t accountId, uint32_t appId) {
-    std::lock_guard<std::mutex> lk(g_serveCacheMtx);
-    g_serveCache.erase(ServeCacheKey(accountId, appId));
+    const uint64_t key = ServeCacheKey(accountId, appId);
+    {
+        std::lock_guard<std::mutex> lk(g_serveCacheMtx);
+        g_serveCache.erase(key);
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_serveInflightMtx);
+        g_serveInflight.erase(key);
+    }
 }
 
 // Update serve cache. Reject lower-CN out-of-order completions while entry is fresh.
@@ -557,13 +576,48 @@ StateFetchResult FetchCloudStateForServe(uint32_t accountId, uint32_t appId) {
         }
     }
     // Miss / stale / contention -> live fetch on bg thread (unbounded; BeginBatch needs fresh CN).
-    auto fetchFut = std::async(std::launch::async, [accountId, appId]() {
-        return FetchCloudState(accountId, appId);
-    });
-    CoopYield::PumpUntil([&fetchFut]() {
-        return fetchFut.wait_for(std::chrono::milliseconds(0)) ==
-               std::future_status::ready;
-    });
+    // Coalesce concurrent misses for the same (account, app) so multi-file download
+    // bursts share one cloud metadata fetch instead of hammering the provider.
+    const uint64_t key = ServeCacheKey(accountId, appId);
+    std::shared_future<StateFetchResult> fetchFut;
+    {
+        std::lock_guard<std::mutex> lk(g_serveInflightMtx);
+        auto it = g_serveInflight.find(key);
+        if (it != g_serveInflight.end()) {
+            fetchFut = it->second.fut;
+        } else {
+            auto promise = std::make_shared<std::promise<StateFetchResult>>();
+            fetchFut = promise->get_future().share();
+            const uint64_t gen = ++g_serveInflightGen;
+            g_serveInflight[key] = InflightServeEntry{gen, fetchFut};
+            std::thread([accountId, appId, key, gen, promise]() {
+                struct InflightGuard {
+                    uint64_t key;
+                    uint64_t gen;
+                    ~InflightGuard() {
+                        std::lock_guard<std::mutex> lk(g_serveInflightMtx);
+                        auto it = g_serveInflight.find(key);
+                        if (it != g_serveInflight.end() && it->second.generation == gen)
+                            g_serveInflight.erase(it);
+                    }
+                } guard{key, gen};
+                try {
+                    promise->set_value(FetchCloudState(accountId, appId));
+                } catch (...) {
+                    try { promise->set_value({ StateFetchStatus::FetchFailed, {} }); } catch (...) {}
+                }
+            }).detach();
+        }
+    }
+
+    if (CoopYield::CanYieldCurrentThread()) {
+        CoopYield::PumpUntil([&fetchFut]() {
+            return fetchFut.wait_for(std::chrono::milliseconds(0)) ==
+                   std::future_status::ready;
+        });
+    } else {
+        fetchFut.wait();
+    }
     return fetchFut.get();
 }
 

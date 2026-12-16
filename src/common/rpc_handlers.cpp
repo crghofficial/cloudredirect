@@ -367,10 +367,11 @@ static void PrepareBatchCanonicalTokens(uint32_t accountId, uint32_t appId) {
     }
 
     // File->root-token mappings are persisted to disk by the upload path; load
-    // them directly. (Previously also checked the AutoCloud bootstrap's in-memory
-    // cache, but that component is gone -- disk is the single source of truth.)
+    // cooperatively off Steam's main thread in case cloud fallback is needed.
     std::unordered_map<std::string, std::string> tokens =
-        CloudStorage::LoadFileTokens(accountId, appId);
+        CoopYield::RunCooperatively([accountId, appId]() {
+            return CloudStorage::LoadFileTokens(accountId, appId);
+        });
 
     std::lock_guard<std::mutex> lock(g_batchCanonicalTokensMutex);
     // Mark prepared unconditionally so an empty result is cached too.
@@ -484,6 +485,12 @@ static bool RemoveFileToken(uint32_t accountId, uint32_t appId, const std::strin
 // Persist file -> root-token map (memory wins on key conflicts).
 static void PersistFileTokens(uint32_t accountId, uint32_t appId) {
     uint64_t key = MakeAppAccountKey(accountId, appId);
+    // Perform any cloud token-fallback load off Steam's main thread before locking
+    // g_tokenCaptureMutex so we never hold a CR mutex across a cooperative yield.
+    auto diskTokens = CoopYield::RunCooperatively([accountId, appId]() {
+        return CloudStorage::LoadFileTokens(accountId, appId);
+    });
+
     std::lock_guard<std::mutex> captureLock(g_tokenCaptureMutex);
 
     std::unordered_map<std::string, std::string> snapshot;
@@ -493,7 +500,6 @@ static void PersistFileTokens(uint32_t accountId, uint32_t appId) {
         if (it != g_fileTokens.end()) snapshot = it->second;
     }
 
-    auto diskTokens = CloudStorage::LoadFileTokens(accountId, appId);
     size_t mergedFromDisk = 0;
     for (auto& kv : diskTokens) {
         if (IsReservedBlobFilename(kv.first)) continue;
@@ -589,10 +595,14 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
             }
         }
         if (repeatCall) {
-            // CN probe; on change, invalidate cache and fall through to full fetch.
+            // CN probe; run cooperatively off Steam's main thread so retries/latency
+            // never stall BMainLoop. On change, invalidate cache and fall through.
             bool probeNeeded = CloudStorage::IsCloudActive() && cachedCN > 0;
             uint64_t remoteCN = probeNeeded
-                ? CloudStorage::FetchCloudCN(accountId, appId) : cachedCN;
+                ? CoopYield::RunCooperatively([accountId, appId]() {
+                      return CloudStorage::FetchCloudCN(accountId, appId);
+                  })
+                : cachedCN;
             if (probeNeeded && remoteCN == 0) {
                 // Probe failed; invalidate cache and fall through to full fetch.
                 LOG("[NS-CL] GetAppFileChangelist app=%u: CN probe failed, invalidating cache",
@@ -888,15 +898,25 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
             }
         }
     }
+    // Confirmed empty new app (CN=0, 0 files): skip cloud token fetches that can
+    // only return Missing and stall startup on slow/rate-limited providers.
+    const bool skipCloudTokenLookup =
+        haveCloudManifest && !inconclusiveFetch && cloudCN == 0 && files.empty();
+
     // No disk tokens: skip cloud download for apps with no UFS rules.
     if (rootTokens.empty()) {
         std::string steamPath = CloudIntercept::GetSteamPath();
         if (!steamPath.empty()) {
-            auto scanResult = AutoCloudScan::GetFileList(steamPath, accountId, appId);
+            auto scanResult = CoopYield::RunCooperatively([steamPath, accountId, appId]() {
+                return AutoCloudScan::GetFileList(steamPath, accountId, appId);
+            });
             appHasUfsRules = scanResult.hasRules;
-            if (appHasUfsRules) {
-                // Has rules but no tokens on disk -- fall back to full cloud load.
-                rootTokens = CloudStorage::LoadRootTokens(accountId, appId);
+            if (appHasUfsRules && !skipCloudTokenLookup) {
+                // Has rules but no tokens on disk -- fall back to full cloud load
+                // cooperatively off Steam's main thread.
+                rootTokens = CoopYield::RunCooperatively([accountId, appId]() {
+                    return CloudStorage::LoadRootTokens(accountId, appId);
+                });
             }
             for (const auto& fe : scanResult.files) {
                 if (!fe.rootToken.empty()) rootTokens.insert(fe.rootToken);
@@ -915,7 +935,7 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
     }
 
     // Snapshot file -> root-token map; same straddle gate as root tokens.
-    // No UFS rules: skip cloud download.
+    // No UFS rules (or confirmed empty new app): skip cloud download.
     std::unordered_map<std::string, std::string> fileTokenSnapshot;
     bool needsDiskLoad = false;
     {
@@ -930,8 +950,10 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
     }
     if (needsDiskLoad) {
         SetRpcCrashContext("GetChangelist:file-token-disk", "Cloud.GetAppFileChangelist#1", appId);
-        auto loaded = appHasUfsRules
-            ? CloudStorage::LoadFileTokens(accountId, appId)
+        auto loaded = (appHasUfsRules && !skipCloudTokenLookup)
+            ? CoopYield::RunCooperatively([accountId, appId]() {
+                  return CloudStorage::LoadFileTokens(accountId, appId);
+              })
             : LocalMetadataStore::LoadFileTokens(accountId, appId);
         std::lock_guard<std::mutex> lock(g_fileTokensMutex);
         auto it = g_fileTokens.find(appKey);
@@ -1220,10 +1242,13 @@ RpcResult HandleLaunchIntent(uint32_t appId, const std::vector<PB::Field>& reqBo
     EnsureAppQuotaInjected(accountId, appId, nullptr);
     EnsureSaveFilesInjected(appId);
 
-    // Fetch cloud state (SHAs for cache-first restore + session management).
+    // Fetch cloud state cooperatively off Steam's main thread so launch intent
+    // never stalls BMainLoop while waiting on cloud I/O or retries.
     CloudStorage::StateFetchResult stateResult;
     if (CloudStorage::IsCloudActive()) {
-        stateResult = CloudStorage::FetchCloudState(accountId, appId);
+        stateResult = CoopYield::RunCooperatively([accountId, appId]() {
+            return CloudStorage::FetchCloudState(accountId, appId);
+        });
     }
 
     ConsumeConflictLocalChoice(appId);
@@ -1245,78 +1270,99 @@ RpcResult HandleLaunchIntent(uint32_t appId, const std::vector<PB::Field>& reqBo
     // cache can tell our session apart from a foreign machine's.
     CloudStorage::NoteOwnClientId(currentSession.clientId);
 
-    // Cloud session management -- reuse stateResult from above (already fetched).
+    // Cloud session management -- run RMW + cloud publishes on a worker thread
+    // while cooperatively yielding Steam's coroutine (holding no CR mutex on the
+    // Steam main thread across yields).
     PB::Writer body;
     bool sessionConflict = false;
     if (stateResult.status == CloudStorage::StateFetchStatus::Ok) {
-        // Sync mutex: serialize state RMW to prevent interleaved publishes.
-        // Cooperative acquire: hard lock would stall BMainLoop past 15s watchdog.
-        auto syncMtx = CloudStorage::AcquireAppSyncMutex(accountId, appId);
-        auto syncLock = CoopYield::LockCooperatively(*syncMtx);
+        struct LaunchSessionOutcome {
+            bool hasConflictOp = false;
+            std::string conflictMachine;
+            uint64_t conflictClientId = 0;
+            uint32_t conflictTime = 0;
+            bool sessionConflict = false;
+        };
 
-        auto& state = stateResult.state;
-        uint64_t now = static_cast<uint64_t>(time(nullptr));
+        auto outcome = CoopYield::RunCooperatively(
+            [accountId, appId, currentSession, ignorePendingOperations,
+             state = std::move(stateResult.state)]() mutable -> LaunchSessionOutcome {
+                LaunchSessionOutcome out{};
+                auto syncMtx = CloudStorage::AcquireAppSyncMutex(accountId, appId);
+                std::lock_guard<std::mutex> syncLock(*syncMtx);
 
-        if (state.hasActiveSession() &&
-            state.session.clientId != currentSession.clientId) {
-            // Another machine holds session lock; EResult=108 triggers conflict UI.
-            LOG("[NS] LaunchIntent app=%u: another session active (machine=%s, client=%llu, age=%llus)",
-                appId, state.session.machineName.c_str(),
-                state.session.clientId,
-                now - state.session.timeLastUpdated);
-            PB::Writer op;
-            op.WriteVarint(1, 1); // operation = AppSessionActive
-            op.WriteString(2, state.session.machineName);
-            op.WriteVarint(3, state.session.clientId);
-            op.WriteVarint(4, static_cast<uint32_t>(state.session.timeLastUpdated));
-            body.WriteSubmessage(1, op);
+                uint64_t now = static_cast<uint64_t>(time(nullptr));
 
-            if (!ignorePendingOperations) {
-                // Steam expects EResult=108 to trigger the conflict UI.
-                sessionConflict = true;
-            } else {
-                // "Play anyway" -- override stale session.
-                state.session.clientId = currentSession.clientId;
-                state.session.machineName = currentSession.machineName;
-                state.session.timeLastUpdated = now;
-                state.session.operation = "active";
-                // Session-only: skip blob verification (lockOnly=true).
-                if (!CloudStorage::PublishCloudState(accountId, appId, state, /*lockOnly=*/true)) {
-                    LOG("[NS] LaunchIntent app=%u: session override publish failed", appId);
-                }
-                LOG("[NS] LaunchIntent app=%u: forced session override (machine=%s, client=%llu)",
-                    appId, currentSession.machineName.c_str(), currentSession.clientId);
-            }
-        } else {
-            state.session.clientId = currentSession.clientId;
-            state.session.machineName = currentSession.machineName;
-            state.session.timeLastUpdated = now;
-            state.session.operation = "active";
-            // Session-only: skip blob verification (lockOnly=true).
-            if (!CloudStorage::PublishCloudState(accountId, appId, state, /*lockOnly=*/true)) {
-                // Publish refused/failed -- typically the CN-monotonic guard saw a
-                // newer cloud state (another machine published in the window).
-                // Re-fetch the fresh state and re-apply our session onto it.
-                LOG("[NS] LaunchIntent app=%u: session acquire publish failed, re-fetching to reconcile", appId);
-                auto freshResult = CloudStorage::FetchCloudState(accountId, appId);
-                if (freshResult.status == CloudStorage::StateFetchStatus::Ok) {
-                    auto& freshState = freshResult.state;
-                    if (freshState.hasActiveSession() &&
-                        freshState.session.clientId != currentSession.clientId) {
-                        // Another machine acquired the session in the window.
-                        LOG("[NS] LaunchIntent app=%u: another machine acquired session during retry", appId);
-                        sessionConflict = !ignorePendingOperations;
+                if (state.hasActiveSession() &&
+                    state.session.clientId != currentSession.clientId) {
+                    // Another machine holds session lock; EResult=108 triggers conflict UI.
+                    LOG("[NS] LaunchIntent app=%u: another session active (machine=%s, client=%llu, age=%llus)",
+                        appId, state.session.machineName.c_str(),
+                        state.session.clientId,
+                        now - state.session.timeLastUpdated);
+                    out.hasConflictOp = true;
+                    out.conflictMachine = state.session.machineName;
+                    out.conflictClientId = state.session.clientId;
+                    out.conflictTime = static_cast<uint32_t>(state.session.timeLastUpdated);
+
+                    if (!ignorePendingOperations) {
+                        // Steam expects EResult=108 to trigger the conflict UI.
+                        out.sessionConflict = true;
                     } else {
-                        freshState.session = state.session;
-                        if (!CloudStorage::PublishCloudState(accountId, appId, freshState, /*lockOnly=*/true)) {
-                            LOG("[NS] LaunchIntent app=%u: session acquire retry also failed", appId);
+                        // "Play anyway" -- override stale session.
+                        state.session.clientId = currentSession.clientId;
+                        state.session.machineName = currentSession.machineName;
+                        state.session.timeLastUpdated = now;
+                        state.session.operation = "active";
+                        // Session-only: skip blob verification (lockOnly=true).
+                        if (!CloudStorage::PublishCloudState(accountId, appId, state, /*lockOnly=*/true)) {
+                            LOG("[NS] LaunchIntent app=%u: session override publish failed", appId);
+                        }
+                        LOG("[NS] LaunchIntent app=%u: forced session override (machine=%s, client=%llu)",
+                            appId, currentSession.machineName.c_str(), currentSession.clientId);
+                    }
+                } else {
+                    state.session.clientId = currentSession.clientId;
+                    state.session.machineName = currentSession.machineName;
+                    state.session.timeLastUpdated = now;
+                    state.session.operation = "active";
+                    // Session-only: skip blob verification (lockOnly=true).
+                    if (!CloudStorage::PublishCloudState(accountId, appId, state, /*lockOnly=*/true)) {
+                        // Publish refused/failed -- typically the CN-monotonic guard saw a
+                        // newer cloud state (another machine published in the window).
+                        // Re-fetch the fresh state and re-apply our session onto it.
+                        LOG("[NS] LaunchIntent app=%u: session acquire publish failed, re-fetching to reconcile", appId);
+                        auto freshResult = CloudStorage::FetchCloudState(accountId, appId);
+                        if (freshResult.status == CloudStorage::StateFetchStatus::Ok) {
+                            auto& freshState = freshResult.state;
+                            if (freshState.hasActiveSession() &&
+                                freshState.session.clientId != currentSession.clientId) {
+                                // Another machine acquired the session in the window.
+                                LOG("[NS] LaunchIntent app=%u: another machine acquired session during retry", appId);
+                                out.sessionConflict = !ignorePendingOperations;
+                            } else {
+                                freshState.session = state.session;
+                                if (!CloudStorage::PublishCloudState(accountId, appId, freshState, /*lockOnly=*/true)) {
+                                    LOG("[NS] LaunchIntent app=%u: session acquire retry also failed", appId);
+                                }
+                            }
                         }
                     }
+                    LOG("[NS] LaunchIntent app=%u: acquired session (machine=%s, client=%llu)",
+                        appId, currentSession.machineName.c_str(), currentSession.clientId);
                 }
-            }
-            LOG("[NS] LaunchIntent app=%u: acquired session (machine=%s, client=%llu)",
-                appId, currentSession.machineName.c_str(), currentSession.clientId);
+                return out;
+            });
+
+        if (outcome.hasConflictOp) {
+            PB::Writer op;
+            op.WriteVarint(1, 1); // operation = AppSessionActive
+            op.WriteString(2, outcome.conflictMachine);
+            op.WriteVarint(3, outcome.conflictClientId);
+            op.WriteVarint(4, outcome.conflictTime);
+            body.WriteSubmessage(1, op);
         }
+        sessionConflict = outcome.sessionConflict;
     }
 
     // Don't clear UploadPending here: this runs before GetAppFileChangelist reads the

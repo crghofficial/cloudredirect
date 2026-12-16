@@ -1,0 +1,7 @@
+{
+  global:
+    CloudRedirect_CliMain;
+    CR_GetVersion;
+  local:
+    *;
+};

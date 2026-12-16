@@ -312,6 +312,22 @@ public partial class MigrationPage : Page
                 using var doc = JsonDocument.Parse(json);
                 var root = doc.RootElement;
 
+                // 0) Custom Google Drive OAuth uses its own isolated token file.
+                if (provider == "gdrive" &&
+                    root.TryGetProperty("gdrive_oauth_mode", out var modeProp) &&
+                    modeProp.ValueKind == JsonValueKind.String &&
+                    modeProp.GetString() == "custom")
+                {
+                    var credPath = Path.Combine(configDir, "gdrive_oauth_client.json");
+                    var credJson = TokenFile.ReadJson(credPath);
+                    if (!string.IsNullOrEmpty(credJson) &&
+                        OAuthService.ParseGoogleOAuthJson(credJson, out var customCid, out _, out _))
+                    {
+                        return OAuthService.GetCustomGDriveTokenPath(configDir, customCid);
+                    }
+                    return null;
+                }
+
                 // 1) Per-provider registry (survives provider switches).
                 if (root.TryGetProperty("token_paths", out var tps) &&
                     tps.ValueKind == JsonValueKind.Object &&

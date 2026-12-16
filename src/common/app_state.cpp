@@ -332,7 +332,8 @@ static StateFetchResult FetchCloudStateLive(uint32_t accountId, uint32_t appId,
 
     std::string statePath = CloudMetadataPath(accountId, appId, kStateFilename);
     std::vector<uint8_t> data;
-    if (g_stateProvider->Download(statePath, data)) {
+    auto dlStatus = g_stateProvider->DownloadWithStatus(statePath, data);
+    if (dlStatus == ICloudProvider::DownloadStatus::Ok) {
         if (data.size() > MAX_STATE_SIZE) {
             LOG("[AppState] FetchCloudState app %u: state file too large (%zu bytes)",
                 appId, data.size());
@@ -351,8 +352,7 @@ static StateFetchResult FetchCloudStateLive(uint32_t accountId, uint32_t appId,
         return { StateFetchStatus::Ok, std::move(state) };
     }
 
-    auto existsStatus = g_stateProvider->CheckExists(statePath);
-    if (existsStatus == ICloudProvider::ExistsStatus::Missing) {
+    if (dlStatus == ICloudProvider::DownloadStatus::Missing) {
         // No canonical state: nothing to migrate from when the caller forbids it
         // (e.g. PublishCloudState's regression re-check). Absent state means there
         // is no newer cloud CN to regress against, so report NotFound.

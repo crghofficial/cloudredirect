@@ -48,6 +48,32 @@ Page {
     }
 
     property bool r2HasSecret: false
+    property bool s3HasSecret: false
+
+    // Optional Google Drive custom OAuth state (collapsed by default)
+    property bool gdriveAdvancedOpen: false
+    property bool gdriveCustomActive: false
+    property bool gdriveHasCustomCreds: false
+    property bool gdriveHasSecret: false
+    property bool gdriveHasDefaultToken: false
+    property bool gdriveHasLocalSaves: false
+    property bool gdriveSteamRunning: false
+    property string gdriveMaskedClientId: ""
+
+    function loadGDriveOAuthForm() {
+        if (!backend) return
+        var s = backend.getGDriveOAuthSettings()
+        gdriveCustomActive = s.custom_active === true
+        gdriveHasCustomCreds = s.has_custom_credentials === true
+        gdriveHasSecret = s.has_secret === true
+        gdriveHasDefaultToken = s.has_default_token === true
+        gdriveHasLocalSaves = s.has_local_saves === true
+        gdriveSteamRunning = s.steam_running === true
+        gdriveMaskedClientId = s.masked_client_id || ""
+        if (gdriveClientIdField.text === "" && s.client_id) {
+            gdriveClientIdField.text = s.client_id
+        }
+    }
 
     // Pre-fill the S3 form from the saved credentials (non-secret fields only).
     function loadS3Form() {
@@ -66,8 +92,6 @@ Page {
         s3SecretField.text = ""
         s3HasSecret = c.has_secret === true
     }
-
-    property bool s3HasSecret: false
 
     function currentProviderIndex() {
         var name = (backend && backend.providerName) ? backend.providerName : "local"
@@ -97,6 +121,77 @@ Page {
         }
     }
 
+    FileDialog {
+        id: gdriveOAuthJsonDialog
+        title: "Import Google OAuth Client JSON"
+        nameFilters: ["JSON files (*.json)", "All files (*)"]
+        onAccepted: {
+            if (!backend) return
+            var res = backend.importGDriveOAuthJson(selectedFile.toString())
+            if (!res.ok) {
+                statusText.text = "Error: " + (res.error || "Invalid Google OAuth JSON file.")
+                return
+            }
+            gdriveClientIdField.text = res.client_id || ""
+            gdriveClientSecretField.text = res.client_secret || ""
+            if (res.client_type === "web") {
+                statusText.text = "Imported credentials from a Web OAuth JSON. A Desktop app OAuth client is recommended for Google Drive."
+            } else {
+                statusText.text = "Imported Google OAuth credentials. Click 'Sign in with Custom OAuth' to verify and activate."
+            }
+        }
+    }
+
+    Dialog {
+        id: customOAuthConfirmDialog
+        title: "No Existing CloudRedirect Folder Visible"
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(parent.width - 40, 500)
+        standardButtons: Dialog.Ok | Dialog.Cancel
+
+        onAccepted: {
+            if (backend && backend.activatePendingCustomGDriveOAuth()) {
+                gdriveClientSecretField.text = ""
+                refreshAuthState()
+                loadGDriveOAuthForm()
+                statusText.text = gdriveSteamRunning
+                    ? "Switched to custom Google OAuth. Restart Steam for changes to take effect."
+                    : "Switched to custom Google OAuth. Changes take effect on next Steam launch."
+            } else {
+                statusText.text = "Error: Failed to activate custom OAuth credentials."
+            }
+        }
+        onRejected: {
+            if (backend) backend.discardPendingCustomGDriveOAuth()
+            refreshAuthState()
+            loadGDriveOAuthForm()
+            statusText.text = "Cancelled. Your existing Google Drive sign-in was kept unchanged."
+        }
+
+        ColumnLayout {
+            width: parent.width
+            spacing: 8
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                text: "Your custom Google OAuth client signed in, but it cannot see an existing 'CloudRedirect' folder on Google Drive."
+            }
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                opacity: 0.8
+                text: "Because Google Drive's drive.file scope isolates files per OAuth app, saves created with the default app (or another OAuth client) are not visible to this new project."
+            }
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                opacity: 0.8
+                text: "Continuing will start a separate CloudRedirect folder for this OAuth client on next Steam launch. Your existing default sign-in and previous saves will NOT be deleted or modified, and you can switch back to Default OAuth at any time."
+            }
+        }
+    }
+
     Connections {
         target: oauth
         function onStatusMessage(msg) {
@@ -108,10 +203,32 @@ Page {
             authUrlBox.visible = false
             backend.refreshStatus()
             refreshAuthState()
+            loadGDriveOAuthForm()
+        }
+        function onCustomGDriveAuthReady(cloudFolderFound) {
+            authUrlBox.visible = false
+            loadGDriveOAuthForm()
+            if (cloudFolderFound || (!gdriveHasDefaultToken && !gdriveHasLocalSaves && gdriveOAuthMode !== "custom")) {
+                if (backend && backend.activatePendingCustomGDriveOAuth()) {
+                    gdriveClientSecretField.text = ""
+                    refreshAuthState()
+                    loadGDriveOAuthForm()
+                    statusText.text = cloudFolderFound
+                        ? "Custom Google OAuth verified (existing CloudRedirect folder found) and activated."
+                        : "Custom Google OAuth verified and activated."
+                } else {
+                    statusText.text = "Error: Could not activate custom Google OAuth."
+                }
+            } else {
+                customOAuthConfirmDialog.open()
+            }
         }
         function onAuthFailed(provider, error) {
+            if (backend) backend.discardPendingCustomGDriveOAuth()
             statusText.text = "Error: " + error
             authUrlBox.visible = false
+            refreshAuthState()
+            loadGDriveOAuthForm()
         }
         function onBrowserFailed(url) {
             statusText.text = "Could not open browser. Copy the URL below and paste it in your browser:"
@@ -124,6 +241,7 @@ Page {
         target: backend
         function onSettingsChanged() {
             refreshAuthState()
+            loadGDriveOAuthForm()
             // Keep combo in sync with backend
             if (comboReady) {
                 var expected = currentProviderIndex()
@@ -232,7 +350,10 @@ Page {
                                     return "Syncing to " + backend.syncFolderPath
                                 return "No folder configured"
                             }
-                            if (provider.value === "gdrive" && gdriveAuth) return "Authenticated"
+                            if (provider.value === "gdrive" && gdriveAuth)
+                                return gdriveCustomActive ? "Authenticated (Custom OAuth)" : "Authenticated"
+                            if (provider.value === "gdrive" && gdriveCustomActive)
+                                return "Not authenticated (Custom OAuth)"
                             if (provider.value === "onedrive" && onedriveAuth) return "Authenticated"
                             if (provider.value === "r2") return r2Auth ? "Credentials saved" : "No credentials saved"
                             if (provider.value === "s3") return s3Auth ? "Credentials saved" : "No credentials saved"
@@ -520,9 +641,160 @@ Page {
                 text: gdriveAuth ? "Re-authenticate" : "Sign in with Google"
                 highlighted: !gdriveAuth
                 onClicked: {
-                    if (backend && oauth) {
-                        let tokenPath = backend.providerPath || backend.defaultTokenPath("gdrive")
-                        oauth.startAuth("gdrive", tokenPath)
+                    if (backend) {
+                        backend.startActiveGDriveAuth()
+                    }
+                }
+            }
+
+            Frame {
+                id: gdriveAdvancedFrame
+                visible: currentProvider().value === "gdrive"
+                Layout.fillWidth: true
+                Layout.leftMargin: 20
+                Layout.rightMargin: 20
+                onVisibleChanged: if (visible) loadGDriveOAuthForm()
+                Component.onCompleted: loadGDriveOAuthForm()
+
+                ColumnLayout {
+                    width: parent.width
+                    spacing: 10
+
+                    RowLayout {
+                        Layout.fillWidth: true
+
+                        Label {
+                            text: "Advanced Settings"
+                            font.bold: true
+                        }
+
+                        Item { Layout.fillWidth: true }
+
+                        Button {
+                            text: gdriveAdvancedOpen ? "Hide" : "Show"
+                            onClicked: {
+                                gdriveAdvancedOpen = !gdriveAdvancedOpen
+                                if (gdriveAdvancedOpen) loadGDriveOAuthForm()
+                            }
+                        }
+                    }
+
+                    ColumnLayout {
+                        visible: gdriveAdvancedOpen
+                        Layout.fillWidth: true
+                        spacing: 10
+
+                        Label {
+                            text: gdriveCustomActive
+                                ? "OAuth Client: Custom (" + gdriveMaskedClientId + ")"
+                                : "OAuth Client: Default (built-in)"
+                            opacity: 0.8
+                            wrapMode: Text.WordWrap
+                            Layout.fillWidth: true
+                        }
+
+                        Label {
+                            text: "Optional: use your own Google Cloud Desktop OAuth client. Because Google Drive's drive.file scope isolates files per OAuth app, saves created with the default app will not be visible to a custom client. Your existing sign-in stays untouched until custom sign-in succeeds."
+                            opacity: 0.6
+                            wrapMode: Text.WordWrap
+                            Layout.fillWidth: true
+                            font.pointSize: 9
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            Button {
+                                text: "Import Google OAuth JSON..."
+                                onClicked: gdriveOAuthJsonDialog.open()
+                            }
+
+                            Button {
+                                text: "Setup Guide"
+                                onClicked: Qt.openUrlExternally("https://github.com/crghofficial/cloudredirect/blob/master/CUSTOM_GOOGLE_OAUTH.md")
+                            }
+                        }
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 4
+                            Label { text: "OAuth Client ID"; opacity: 0.8 }
+                            TextField {
+                                id: gdriveClientIdField
+                                Layout.fillWidth: true
+                                placeholderText: "1234567890-xxxx.apps.googleusercontent.com"
+                            }
+                        }
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 4
+                            Label { text: "OAuth Client Secret"; opacity: 0.8 }
+                            TextField {
+                                id: gdriveClientSecretField
+                                Layout.fillWidth: true
+                                echoMode: TextInput.Password
+                                placeholderText: gdriveHasSecret
+                                    ? "(unchanged - leave blank to keep existing)"
+                                    : "GOCSPX-..."
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            Button {
+                                text: "Sign in with Custom OAuth"
+                                onClicked: {
+                                    if (!backend) return
+                                    var err = backend.startCustomGDriveOAuth(
+                                        gdriveClientIdField.text,
+                                        gdriveClientSecretField.text)
+                                    if (err !== "") {
+                                        statusText.text = "Error: " + err
+                                    }
+                                }
+                            }
+
+                            Button {
+                                visible: gdriveCustomActive
+                                text: "Use Default OAuth"
+                                onClicked: {
+                                    if (!backend) return
+                                    backend.switchToDefaultGDriveOAuth()
+                                    refreshAuthState()
+                                    loadGDriveOAuthForm()
+                                    statusText.text = gdriveSteamRunning
+                                        ? "Switched back to default Google OAuth. Restart Steam for changes to take effect."
+                                        : "Switched back to default Google OAuth."
+                                }
+                            }
+
+                            Button {
+                                visible: gdriveHasCustomCreds && !gdriveCustomActive
+                                text: "Clear Custom Credentials"
+                                onClicked: {
+                                    if (!backend) return
+                                    backend.clearCustomGDriveCredentials()
+                                    gdriveClientIdField.text = ""
+                                    gdriveClientSecretField.text = ""
+                                    refreshAuthState()
+                                    loadGDriveOAuthForm()
+                                    statusText.text = "Custom Google OAuth credentials cleared."
+                                }
+                            }
+                        }
+
+                        Label {
+                            visible: statusText.text !== ""
+                            text: statusText.text
+                            opacity: 0.85
+                            wrapMode: Text.WordWrap
+                            Layout.fillWidth: true
+                            font.pointSize: 9
+                        }
                     }
                 }
             }

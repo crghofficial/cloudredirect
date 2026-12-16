@@ -17,11 +17,26 @@ using CloudPushAllFn =
     std::function<void(const std::unordered_map<uint32_t, std::string>& all)>;
 // Read one legacy per-app blob for migration into the account blob.
 using CloudPullLegacyFn = std::function<std::string(uint32_t appId)>;
+enum class LegacyPullStatus { Found, Missing, Error };
+using CloudPullLegacyCheckedFn = std::function<LegacyPullStatus(uint32_t appId, std::string& outJson)>;
 // Read one legacy Playtime/<appId>.bin for migration recovery.
 using CloudPullLegacyPlaytimeFn = std::function<std::string(uint32_t appId)>;
+enum class CloudPullStatus { Updated, NotModified, Failed };
+using CloudPullIfModifiedFn = std::function<CloudPullStatus(
+    const std::string& knownVersion,
+    std::unordered_map<uint32_t, std::string>& out,
+    std::string& outVersion)>;
 void SetCloudProvider(CloudPullAllFn pullAll, CloudPushAllFn pushAll,
                       CloudPullLegacyFn pullLegacy = nullptr,
                       CloudPullLegacyPlaytimeFn pullLegacyPlaytime = nullptr);
+// Optional error-aware legacy pull: distinguishes Missing (safe to mark migrated)
+// from transient Error (retry on a later launch).
+void SetCloudLegacyCheckedPull(CloudPullLegacyCheckedFn pullLegacyChecked);
+void SetCloudLegacyPlaytimeCheckedPull(CloudPullLegacyCheckedFn pullLegacyPlaytimeChecked);
+// Optional conditional pull: avoids downloading/re-parsing unchanged stats.json.
+void SetCloudConditionalPull(CloudPullIfModifiedFn pullIfModified);
+// Isolate legacy migration markers per cloud storage scope (e.g. default vs custom OAuth).
+void SetCloudScopeId(const std::string& scopeId);
 
 // Merge strategies for stat values (mirrors Steam's resolution_method + type_int).
 enum class StatMerge : uint8_t {
@@ -128,6 +143,10 @@ void ResetForTesting();
 // Re-pull + merge each app's cloud blob; returns apps whose playtime advanced
 // (another device played) for a live notification. Runs in the background.
 std::vector<uint32_t> RefreshFromCloud(const std::vector<uint32_t>& appIds);
+
+// Mark the account-wide stats blob dirty again (e.g., when a pushAll RMW read
+// fails transiently and aborts to avoid clobbering another device's stats).
+void MarkCloudBlobDirty();
 
 // Returns true if data exists on disk.
 bool LoadAppStats(uint32_t appId, AppStats& out);

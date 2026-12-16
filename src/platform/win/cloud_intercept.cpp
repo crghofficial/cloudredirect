@@ -4578,6 +4578,9 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
                 std::string syncPath = cfg["sync_path"].str();
                 if (providerName == "folder" && !syncPath.empty()) {
                     initPath = syncPath;
+                } else if (providerName == "gdrive") {
+                    std::string cfgDir = configPath.substr(0, configPath.rfind('\\') + 1);
+                    initPath = ResolveProviderTokenPath(cfgDir, configStr, providerName);
                 }
 
                 if (!initPath.empty() && provider->Init(initPath)) {
@@ -4674,6 +4677,7 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
         LOG("[NS] No config.json at %s -- local-only mode", configPath.c_str());
     }
 
+    std::string cloudScopeId = provider ? provider->StorageScopeKey() : std::string();
     CloudStorage::Init(cloudRoot, std::move(provider));
     g_startupMetadataScheduled.store(false);
 
@@ -4717,9 +4721,14 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
             // Read the current account blob as the merge base.
             Json::Value root = Json::Object();
             std::vector<uint8_t> cur;
-            if (CloudStorage::DownloadCloudMetadataWithLegacyFallback(
-                    accountId, CloudIntercept::kAccountScopeAppId, "stats.json",
-                    nullptr, cur) && !cur.empty()) {
+            auto fetch = CloudStorage::FetchCloudMetadataStatus(
+                accountId, CloudIntercept::kAccountScopeAppId, "stats.json", cur);
+            if (fetch == CloudStorage::MetadataFetch::Error) {
+                LOG("[Stats] pushAll aborted: transient cloud read error on stats.json; deferring upload to preserve other devices' stats");
+                StatsStore::MarkCloudBlobDirty();
+                return;
+            }
+            if (fetch == CloudStorage::MetadataFetch::Ok && !cur.empty()) {
                 Json::Value parsed = Json::Parse(
                     std::string(reinterpret_cast<const char*>(cur.data()), cur.size()));
                 if (parsed.type == Json::Type::Object) root = std::move(parsed);
@@ -4777,12 +4786,78 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
                 return std::string(reinterpret_cast<const char*>(data.data()), data.size());
             return std::string();
         });
+    // Error-aware legacy pull: distinguishes confirmed Missing from transient API errors
+    // so MigrateLegacyBlobs can permanently mark absent apps without losing data on 403/5xx.
+    StatsStore::SetCloudLegacyCheckedPull(
+        [](uint32_t appId, std::string& outJson) -> StatsStore::LegacyPullStatus {
+            outJson.clear();
+            CloudStorage::InflightSyncScope guard;
+            if (!guard.entered) return StatsStore::LegacyPullStatus::Error;
+            uint32_t accountId = GetAccountId();
+            if (accountId == 0) return StatsStore::LegacyPullStatus::Error;
+            std::vector<uint8_t> data;
+            auto fetch = CloudStorage::FetchCloudMetadataStatus(
+                accountId, appId, "stats.json", data);
+            if (fetch == CloudStorage::MetadataFetch::Error)
+                return StatsStore::LegacyPullStatus::Error;
+            if (fetch == CloudStorage::MetadataFetch::Missing || data.empty())
+                return StatsStore::LegacyPullStatus::Missing;
+            outJson.assign(reinterpret_cast<const char*>(data.data()), data.size());
+            return StatsStore::LegacyPullStatus::Found;
+        });
+    StatsStore::SetCloudLegacyPlaytimeCheckedPull(
+        [](uint32_t appId, std::string& outJson) -> StatsStore::LegacyPullStatus {
+            outJson.clear();
+            CloudStorage::InflightSyncScope guard;
+            if (!guard.entered) return StatsStore::LegacyPullStatus::Error;
+            uint32_t accountId = GetAccountId();
+            if (accountId == 0) return StatsStore::LegacyPullStatus::Error;
+            std::vector<uint8_t> data;
+            auto fetch = CloudStorage::FetchLegacyPlaytimeBlobStatus(
+                accountId, appId, data);
+            if (fetch == CloudStorage::MetadataFetch::Error)
+                return StatsStore::LegacyPullStatus::Error;
+            if (fetch == CloudStorage::MetadataFetch::Missing || data.empty())
+                return StatsStore::LegacyPullStatus::Missing;
+            outJson.assign(reinterpret_cast<const char*>(data.data()), data.size());
+            return StatsStore::LegacyPullStatus::Found;
+        });
+    // Conditional pull: uses lightweight metadata revision check on Drive so idle
+    // polling skips full downloads when stats.json has not changed on any device.
+    StatsStore::SetCloudConditionalPull(
+        [](const std::string& knownVersion,
+           std::unordered_map<uint32_t, std::string>& out,
+           std::string& outVersion) -> StatsStore::CloudPullStatus {
+            uint32_t accountId = GetAccountId();
+            if (accountId == 0) return StatsStore::CloudPullStatus::Failed;
+            std::vector<uint8_t> data;
+            auto fetch = CloudStorage::FetchCloudMetadataIfModified(
+                accountId, CloudIntercept::kAccountScopeAppId, "stats.json",
+                knownVersion, data, outVersion);
+            if (fetch == CloudStorage::ConditionalMetadataFetch::Error)
+                return StatsStore::CloudPullStatus::Failed;
+            if (fetch == CloudStorage::ConditionalMetadataFetch::NotModified)
+                return StatsStore::CloudPullStatus::NotModified;
+            if (fetch == CloudStorage::ConditionalMetadataFetch::Missing || data.empty())
+                return StatsStore::CloudPullStatus::Updated;
+            Json::Value root = Json::Parse(
+                std::string(reinterpret_cast<const char*>(data.data()), data.size()));
+            if (root.type != Json::Type::Object)
+                return StatsStore::CloudPullStatus::Updated;
+            for (const auto& [appIdStr, appVal] : root.objVal) {
+                uint32_t appId = (uint32_t)strtoul(appIdStr.c_str(), nullptr, 10);
+                if (appId == 0) continue;
+                out[appId] = Json::Stringify(appVal);
+            }
+            return StatsStore::CloudPullStatus::Updated;
+        });
     // Restrict all playtime/stats tracking to namespace/lua apps only -- real
     // owned games must never have their playtime recorded or synced.
     StatsHandlers::SetNamespacePredicate([](uint32_t appId) { return IsNamespaceApp(appId); });
     // Resolve current accountId lazily so the store can import Steam's native
     // UserGameStats blobs (appcache\stats\UserGameStats_<accountId>_<appId>.bin).
     StatsStore::SetAccountIdProvider([]() -> uint32_t { return GetAccountId(); });
+    StatsStore::SetCloudScopeId(cloudScopeId);
     StatsStore::SetNamespacePredicate([](uint32_t appId) { return IsNamespaceApp(appId); });
     // On import, refresh schema from Steam (forceRefresh detects new achievements;
     // deduped per app per session by g_schemaFetchAttempted).
@@ -4815,11 +4890,12 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
         }
     }
 
-    // Poll cloud for remote playtime advances; enqueue for net-thread to apply.
+    // Poll cloud every 180s for remote playtime advances (conditional check skips
+    // full download when unchanged); enqueue for net-thread to apply.
     {
         std::thread poller([] {
             for (;;) {
-                for (int i = 0; i < 60 && !g_shuttingDown.load(); ++i)
+                for (int i = 0; i < 180 && !g_shuttingDown.load(); ++i)
                     std::this_thread::sleep_for(std::chrono::seconds(1));
                 if (g_shuttingDown.load()) return;
                 // Pure playtime feature: skip the cloud pull + live push when off.

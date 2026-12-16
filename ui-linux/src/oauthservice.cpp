@@ -8,6 +8,7 @@
 #include <QNetworkReply>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QJsonArray>
 #include <QFile>
 #include <QDir>
 #include <QRandomGenerator>
@@ -159,19 +160,45 @@ QString OAuthService::computeCodeChallenge(const QString &verifier)
     return hash.toBase64(QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals);
 }
 
+QString OAuthService::computeOAuthClientHash(const QString &clientId)
+{
+    QByteArray hash = QCryptographicHash::hash(clientId.toUtf8(), QCryptographicHash::Sha1);
+    return QString::fromLatin1(hash.left(8).toHex());
+}
+
 void OAuthService::startAuth(const QString &provider, const QString &tokenPath)
+{
+    startAuthInternal(provider, tokenPath, false, QString(), QString());
+}
+
+void OAuthService::startCustomGDriveAuth(const QString &clientId,
+                                         const QString &clientSecret,
+                                         const QString &tokenPath)
+{
+    startAuthInternal("gdrive", tokenPath, true, clientId.trimmed(), clientSecret.trimmed());
+}
+
+void OAuthService::startAuthInternal(const QString &provider,
+                                     const QString &tokenPath,
+                                     bool isCustomGDrive,
+                                     const QString &customClientId,
+                                     const QString &customClientSecret)
 {
     cancel(); // clean up any previous attempt
 
     m_provider = provider;
     m_tokenPath = tokenPath;
+    m_isCustomGDrive = isCustomGDrive;
+    m_customClientId = customClientId;
+    m_customClientSecret = customClientSecret;
 
     // Generate PKCE values (used for Google Drive)
     m_state = generateRandomString(32);
     m_codeVerifier = generateRandomString(64);
     QString codeChallenge = computeCodeChallenge(m_codeVerifier);
 
-    // OneDrive uses rclone's fixed port 53682, Google Drive uses dynamic port
+    // OneDrive uses rclone's fixed port 53682; default Google Drive uses 53692;
+    // custom Google Desktop OAuth clients support any dynamic loopback port.
     m_server = new QTcpServer(this);
     
     if (provider == "onedrive") {
@@ -183,8 +210,8 @@ void OAuthService::startAuth(const QString &provider, const QString &tokenPath)
             return;
         }
         m_redirectUri = "http://localhost:53682/";
-    } else if (provider == "gdrive") {
-        // Fixed port for Google Drive, ugh
+    } else if (provider == "gdrive" && !m_isCustomGDrive) {
+        // Fixed port for built-in clasp OAuth client
         if (!m_server->listen(QHostAddress::LocalHost, 53692)) {
             emit authFailed(provider, "Failed to start local HTTP server on port 53692: " + m_server->errorString());
             delete m_server;
@@ -193,7 +220,7 @@ void OAuthService::startAuth(const QString &provider, const QString &tokenPath)
         }
         m_redirectUri = "http://localhost:53692/callback";
     } else {
-        // Other providers use dynamic port
+        // Custom Google Desktop OAuth and other providers use a dynamic loopback port
         if (!m_server->listen(QHostAddress::LocalHost, 0)) {
             emit authFailed(provider, "Failed to start local HTTP server: " + m_server->errorString());
             delete m_server;
@@ -213,8 +240,9 @@ void OAuthService::startAuth(const QString &provider, const QString &tokenPath)
     QUrlQuery params;
 
     if (provider == "gdrive") {
+        QString activeClientId = m_isCustomGDrive ? m_customClientId : QString::fromLatin1(GDRIVE_CLIENT_ID);
         authUrl.setUrl(GDRIVE_AUTH_URL);
-        params.addQueryItem("client_id", GDRIVE_CLIENT_ID);
+        params.addQueryItem("client_id", activeClientId);
         params.addQueryItem("redirect_uri", m_redirectUri);
         params.addQueryItem("response_type", "code");
         params.addQueryItem("scope", GDRIVE_SCOPE);
@@ -241,7 +269,8 @@ void OAuthService::startAuth(const QString &provider, const QString &tokenPath)
 
     authUrl.setQuery(params);
 
-    qDebug() << "[OAuth] Auth URL:" << authUrl.toString();
+    qDebug() << "[OAuth] Starting browser authorization for" << provider
+             << (m_isCustomGDrive ? "(custom OAuth)" : "(default OAuth)");
     emit statusMessage("Opening browser for authorization...");
     if (!QDesktopServices::openUrl(authUrl)) {
         qWarning() << "[OAuth] Failed to open browser, emitting URL for manual copy";
@@ -289,7 +318,7 @@ void OAuthService::onNewConnection()
             return;
         }
         QString path = request.mid(4, getEnd - 4);
-        qDebug() << "[OAuth] Received request:" << path;
+        qDebug() << "[OAuth] Received callback request";
 
         // Ignore non-callback requests (favicon, preflight, etc.)
         if (!path.startsWith("/callback") && !path.startsWith("/?")) {
@@ -319,7 +348,7 @@ void OAuthService::onNewConnection()
         } else if (code.isEmpty() || !stateValid) {
             html = "<html><body><h2>Error</h2><p>Invalid callback. Please try again.</p></body></html>";
         } else {
-            html = "<html><body><h2>Authorization Successful</h2><p>You can close this tab and return to CloudRedirect.</p></body></html>";
+            html = "<html><body><h2>Authorization Received</h2><p>Completing sign-in in CloudRedirect. You can close this tab and check the CloudRedirect window.</p></body></html>";
         }
 
         QByteArray response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n" + html.toUtf8();
@@ -351,10 +380,13 @@ void OAuthService::exchangeCodeForTokens(const QString &code, int retryCount)
     QUrlQuery body;
 
     if (m_provider == "gdrive") {
+        QString activeClientId = m_isCustomGDrive ? m_customClientId : QString::fromLatin1(GDRIVE_CLIENT_ID);
+        QString activeClientSecret = m_isCustomGDrive ? m_customClientSecret : QString::fromLatin1(GDRIVE_CLIENT_SECRET);
         tokenUrl.setUrl(GDRIVE_TOKEN_URL);
         body.addQueryItem("code", code);
-        body.addQueryItem("client_id", GDRIVE_CLIENT_ID);
-        body.addQueryItem("client_secret", GDRIVE_CLIENT_SECRET);
+        body.addQueryItem("client_id", activeClientId);
+        if (!activeClientSecret.isEmpty())
+            body.addQueryItem("client_secret", activeClientSecret);
         body.addQueryItem("redirect_uri", m_redirectUri);
         body.addQueryItem("grant_type", "authorization_code");
         body.addQueryItem("code_verifier", m_codeVerifier);
@@ -382,7 +414,30 @@ void OAuthService::exchangeCodeForTokens(const QString &code, int retryCount)
         if (!self) return;
 
         if (reply->error() != QNetworkReply::NoError) {
-            // Retry once -- broken IPv6 fails instantly, retry gives IPv4 a chance
+            int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            QByteArray errBody = reply->readAll();
+            QString oauthErr;
+            QJsonDocument errDoc = QJsonDocument::fromJson(errBody);
+            if (errDoc.isObject()) {
+                oauthErr = errDoc.object().value("error").toString();
+            }
+
+            // Never retry permanent 4xx OAuth client/grant errors (e.g. wrong client_secret -> invalid_client).
+            if (httpStatus >= 400 && httpStatus < 500) {
+                QString detail;
+                if (oauthErr == "invalid_client" || oauthErr == "unauthorized_client") {
+                    detail = QString("Invalid OAuth Client ID or Client Secret (%1).").arg(oauthErr);
+                } else if (!oauthErr.isEmpty()) {
+                    detail = QString("Token exchange rejected (HTTP %1: %2).").arg(httpStatus).arg(oauthErr);
+                } else {
+                    detail = QString("Token exchange rejected (HTTP %1).").arg(httpStatus);
+                }
+                emit authFailed(m_provider, detail);
+                cancel();
+                return;
+            }
+
+            // Retry transient network errors once -- broken IPv6 fails instantly, retry gives IPv4 a chance
             if (retryCount < 2) {
                 qDebug() << "[OAuth] Token exchange failed, retrying:" << reply->errorString();
                 emit statusMessage("Retrying token exchange...");
@@ -421,6 +476,9 @@ void OAuthService::exchangeCodeForTokens(const QString &code, int retryCount)
         tokenObj["access_token"] = accessToken;
         tokenObj["refresh_token"] = refreshToken;
         tokenObj["expires_at"] = expiresAt;
+        if (m_provider == "gdrive" && m_isCustomGDrive) {
+            tokenObj["oauth_client_hash"] = computeOAuthClientHash(m_customClientId);
+        }
 
         QJsonDocument tokenDoc(tokenObj);
         QByteArray tokenJson = tokenDoc.toJson(QJsonDocument::Indented);
@@ -466,9 +524,69 @@ void OAuthService::exchangeCodeForTokens(const QString &code, int retryCount)
             }
         }
 
+        if (m_provider == "gdrive" && m_isCustomGDrive) {
+            emit statusMessage("Verifying Google Drive API access for custom OAuth client...");
+            verifyCustomGDriveAccess(accessToken, m_tokenPath);
+            return;
+        }
+
         emit statusMessage(QString("Tokens saved. Access token expires in %1s (auto-refresh enabled).").arg(expiresIn));
         emit authSucceeded(m_provider);
         cancel(); // stop listener
+    });
+}
+
+void OAuthService::verifyCustomGDriveAccess(const QString &accessToken, const QString &tokenPath)
+{
+    auto *nam = new QNetworkAccessManager(this);
+    QPointer<OAuthService> self(this);
+
+    QUrl url("https://www.googleapis.com/drive/v3/files");
+    QUrlQuery q;
+    q.addQueryItem("q", "name='CloudRedirect' and mimeType='application/vnd.google-apps.folder' and trashed=false and 'root' in parents");
+    q.addQueryItem("fields", "files(id)");
+    q.addQueryItem("pageSize", "1");
+    url.setQuery(q);
+
+    QNetworkRequest req(url);
+    req.setRawHeader("Authorization", ("Bearer " + accessToken).toUtf8());
+
+    QNetworkReply *reply = nam->get(req);
+    connect(reply, &QNetworkReply::finished, this, [this, self, reply, nam, tokenPath]() {
+        reply->setParent(nullptr);
+        reply->deleteLater();
+        nam->deleteLater();
+
+        if (!self) return;
+
+        int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        QByteArray body = reply->readAll();
+        if (reply->error() != QNetworkReply::NoError || httpStatus < 200 || httpStatus >= 300) {
+            // Remove the unverified custom token file so it cannot be accidentally used later.
+            QFile::remove(tokenPath);
+            QString detail;
+            QJsonDocument errDoc = QJsonDocument::fromJson(body);
+            if (errDoc.isObject()) {
+                QJsonObject errObj = errDoc.object().value("error").toObject();
+                detail = errObj.value("message").toString();
+            }
+            QString msg = QString("Google Drive API check failed (HTTP %1). "
+                                  "Make sure Google Drive API is enabled in your Google Cloud project. "
+                                  "Your existing sign-in was kept unchanged.").arg(httpStatus);
+            if (!detail.isEmpty()) msg += " (" + detail.left(120) + ")";
+            emit authFailed("gdrive", msg);
+            cancel();
+            return;
+        }
+
+        bool found = false;
+        QJsonDocument doc = QJsonDocument::fromJson(body);
+        if (doc.isObject()) {
+            QJsonArray files = doc.object().value("files").toArray();
+            found = !files.isEmpty();
+        }
+        emit customGDriveAuthReady(found);
+        cancel();
     });
 }
 

@@ -8,6 +8,7 @@
 #include <QSet>
 
 class QProcess;
+class OAuthService;
 
 class Backend : public QObject
 {
@@ -32,6 +33,8 @@ class Backend : public QObject
 
 public:
     explicit Backend(QObject *parent = nullptr);
+    ~Backend() override;
+    void setOAuthService(OAuthService *oauth) { m_oauth = oauth; }
 
     int managedAppCount() const;
     int remoteOnlyAppCount() const;
@@ -99,6 +102,17 @@ public:
                                        bool allowInsecureHttp,
                                        bool allowInsecureTls,
                                        const QString &caCertPath);
+
+    // Optional custom Google OAuth client management (Advanced Settings).
+    Q_INVOKABLE QVariantMap getGDriveOAuthSettings() const;
+    Q_INVOKABLE QVariantMap importGDriveOAuthJson(const QString &fileUrlOrPath) const;
+    Q_INVOKABLE QString startCustomGDriveOAuth(const QString &clientId,
+                                               const QString &clientSecret);
+    Q_INVOKABLE bool activatePendingCustomGDriveOAuth();
+    Q_INVOKABLE void discardPendingCustomGDriveOAuth();
+    Q_INVOKABLE bool switchToDefaultGDriveOAuth();
+    Q_INVOKABLE bool clearCustomGDriveCredentials();
+    Q_INVOKABLE void startActiveGDriveAuth();
     Q_INVOKABLE bool shouldOfferAutoUpdates() const;
     Q_INVOKABLE void enableAutoUpdates();
     Q_INVOKABLE void dismissAutoUpdatePrompt();
@@ -176,6 +190,11 @@ private:
     QString m_providerName = "local";
     QString m_providerPath;
     QString m_syncFolderPath;
+    QString m_gdriveOAuthMode = "default";
+    QString m_pendingCustomClientId;
+    QString m_pendingCustomClientSecret;
+    QString m_pendingCustomTokenPath;
+    OAuthService *m_oauth = nullptr;
     bool m_providerAuthenticated = false;
     bool m_notificationsEnabled = true;
     // Stats sync -- master switch for playtime sync (achievement schema is

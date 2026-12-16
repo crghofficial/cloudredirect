@@ -35,7 +35,7 @@ Same rough idea on Linux, but involving a flatpak application and a library that
    
 ## Supported cloud providers
 
-- **Google Drive**
+- **Google Drive** (optional personal OAuth project setup: [CUSTOM_GOOGLE_OAUTH.md](CUSTOM_GOOGLE_OAUTH.md))
 - **OneDrive**
 - **Cloudflare R2**
 - **S3-Compatible** - AWS S3, MinIO, Backblaze B2, Wasabi, DigitalOcean Spaces, and any self-hosted S3 server.

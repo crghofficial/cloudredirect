@@ -1,5 +1,5 @@
 #pragma once
-// AutoCloud scan - parses appinfo.vdf AutoCloud rules and produces
+// AutoCloud scan - parses Steam appinfo cache AutoCloud rules and produces
 // a list of matching save files on disk.
 
 #include <string>
@@ -40,11 +40,11 @@ ScanResult GetFileList(const std::string& steamPath,
 // Returns true if appmanifest_<appId>.acf exists in any library.
 bool IsAppInstalled(const std::string& steamPath, uint32_t appId);
 
-// Parse AutoCloud savefiles rules from appinfo.vdf for KV injection.
+// Parse AutoCloud savefiles rules from the appinfo cache for KV injection.
 std::vector<AutoCloudUtil::AutoCloudRuleNative> GetRules(
     const std::string& steamPath, uint32_t appId, uint32_t accountId = 0);
 
-// Get raw rootoverrides for an app from appinfo.vdf.
+// Get raw rootoverrides for an app from the appinfo cache.
 // Returns empty vector if app has no rootoverrides or appinfo can't be parsed.
 std::vector<AutoCloudUtil::AutoCloudRootOverrideNative> GetRootOverrides(
     const std::string& steamPath, uint32_t appId);
@@ -53,7 +53,7 @@ std::vector<AutoCloudUtil::AutoCloudRootOverrideNative> GetRootOverrides(
 std::unordered_map<std::string, std::string> GetRootTokenDirectories(
     const std::string& steamPath, uint32_t appId, uint32_t accountId = 0);
 
-// Look up a game's display name from Steam's appinfo.vdf cache.
+// Look up a game's display name from Steam's appinfo cache.
 // Returns empty string if not found.
 std::string GetAppName(const std::string& steamPath, uint32_t appId);
 

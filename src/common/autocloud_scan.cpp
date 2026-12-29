@@ -168,15 +168,160 @@ static std::string GetAccountNameFromLoginUsers(const std::string& steamPath, ui
     return {};
 }
 
-static std::string GetAppNameFromAppInfo(const std::string& steamPath, uint32_t appId) {
+// Recent Steam clients moved the app cache from appcache/appinfo.vdf into
+// appcache/appinfo/appinfo_XX.vdf shards. A shard has its own string table
+// (record count / string block offset / string count at +16/+20/+24; strings
+// start 44 bytes after the string block offset), followed by records that are
+// a 20-byte digest plus one binary KV appinfo tree. I read only the requested
+// app tree and cache it until any shard changes.
+static bool ReadWholeAppInfoFile(const std::filesystem::path& path, std::vector<uint8_t>& bytes) {
+    std::error_code ec;
+    auto size = std::filesystem::file_size(path, ec);
+    if (ec || size < 32 || size > kMaxAppInfoBytes) return false;
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    bytes.resize(static_cast<size_t>(size));
+    return f.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size)).good();
+}
+
+static bool FindAppInfoTreeInShard(const std::vector<uint8_t>& bytes, uint32_t appId,
+                                   std::vector<AppInfoKVNode>& outTree) {
+    if (bytes.size() < 32) return false;
+    auto u32At = [&bytes](size_t o) -> uint32_t {
+        return static_cast<uint32_t>(bytes[o]) |
+               (static_cast<uint32_t>(bytes[o + 1]) << 8) |
+               (static_cast<uint32_t>(bytes[o + 2]) << 16) |
+               (static_cast<uint32_t>(bytes[o + 3]) << 24);
+    };
+    if (u32At(0) != 0x0756442A) return false;
+    const uint32_t recordCount = u32At(16);
+    const uint32_t stringBlock = u32At(20);
+    const uint32_t stringCount = u32At(24);
+    if (recordCount == 0 || recordCount > 100000 || stringCount > kMaxAppInfoStrings) return false;
+    if (stringBlock > bytes.size() || bytes.size() - stringBlock < 44) return false;
+
+    size_t st = static_cast<size_t>(stringBlock) + 44;
+    std::vector<std::string> strings;
+    try { strings.reserve(stringCount); } catch (...) { return false; }
+    for (uint32_t i = 0; i < stringCount; ++i) {
+        if (st >= bytes.size()) return false;
+        strings.push_back(ReadCStringFromBytes(bytes, st));
+    }
+
+    size_t offset = st;
+    for (uint32_t i = 0; i < recordCount; ++i) {
+        if (offset + 20 > bytes.size()) return false;
+        offset += 20;
+        const size_t treeStart = offset;
+        auto tree = ParseAppInfoKV(bytes, offset, strings);
+        if (offset <= treeStart) return false;
+        const auto* appInfo = FindChild(tree, "appinfo");
+        if (!appInfo) continue;
+        const auto* appidNode = FindChild(appInfo->children, "appid");
+        if (appidNode && appidNode->hasInt && appidNode->intValue == static_cast<int32_t>(appId)) {
+            outTree = std::move(tree);
+            return true;
+        }
+    }
+    return false;
+}
+
+static uint64_t ComputeAppInfoShardStamp(const std::filesystem::path& dir) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec) || ec) return 0;
+    uint64_t totalSize = 0;
+    uint64_t maxMtime = 0;
+    uint64_t nameMix = 0;
+    uint32_t count = 0;
+    std::filesystem::directory_iterator it(dir, ec);
+    const std::filesystem::directory_iterator end;
+    for (; !ec && it != end; it.increment(ec)) {
+        std::error_code fec;
+        if (!it->is_regular_file(fec) || fec) continue;
+        const std::string name = FileUtil::PathToUtf8(it->path().filename());
+        if (name.rfind("appinfo_", 0) != 0 || name.size() < 8 ||
+            name.compare(name.size() - 4, 4, ".vdf") != 0) continue;
+        const auto size = it->file_size(fec);
+        if (fec) return 0;
+        const auto mtime = it->last_write_time(fec);
+        if (fec) return 0;
+        ++count;
+        totalSize += static_cast<uint64_t>(size);
+        const uint64_t ticks = static_cast<uint64_t>(mtime.time_since_epoch().count());
+        if (ticks > maxMtime) maxMtime = ticks;
+        uint64_t nh = 1469598103934665603ULL;
+        for (unsigned char ch : name) { nh ^= ch; nh *= 1099511628211ULL; }
+        nameMix ^= nh;
+    }
+    if (ec || count == 0) return 0;
+    uint64_t h = 1469598103934665603ULL;
+    auto mix = [&h](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
+    mix(count); mix(totalSize); mix(maxMtime); mix(nameMix);
+    return h == 0 ? 1 : h;
+}
+
+static bool LoadShardedAppInfoTree(const std::string& steamPath, uint32_t appId,
+                                   std::vector<AppInfoKVNode>& outTree) {
+    const auto dir = FileUtil::Utf8ToPath(steamPath) / "appcache" / "appinfo";
+    const uint64_t stamp = ComputeAppInfoShardStamp(dir);
+    if (stamp == 0) return false;
+
+    static std::mutex cacheMutex;
+    static uint64_t cachedStamp = 0;
+    static std::unordered_map<uint32_t, std::vector<AppInfoKVNode>> cache;
+    static std::unordered_set<uint32_t> misses;
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        if (cachedStamp != stamp) {
+            cachedStamp = stamp;
+            cache.clear();
+            misses.clear();
+        }
+        auto it = cache.find(appId);
+        if (it != cache.end()) {
+            outTree = it->second;
+            return true;
+        }
+        if (misses.count(appId)) return false;
+    }
+
+    bool found = false;
+    std::vector<AppInfoKVNode> tree;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code fec;
+        if (!it->is_regular_file(fec) || fec) continue;
+        const std::string name = FileUtil::PathToUtf8(it->path().filename());
+        if (name.rfind("appinfo_", 0) != 0 || name.size() < 8 ||
+            name.compare(name.size() - 4, 4, ".vdf") != 0) continue;
+        std::vector<uint8_t> bytes;
+        if (!ReadWholeAppInfoFile(it->path(), bytes)) continue;
+        if (FindAppInfoTreeInShard(bytes, appId, tree)) {
+            found = true;
+            break;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        if (cachedStamp == stamp) {
+            if (found) cache[appId] = tree;
+            else misses.insert(appId);
+        }
+    }
+    if (found) outTree = std::move(tree);
+    return found;
+}
+
+static bool ReadOldAppInfoTree(const std::string& steamPath, uint32_t appId,
+                               std::vector<AppInfoKVNode>& outTree) {
     std::filesystem::path appInfoPath = FileUtil::Utf8ToPath(steamPath) / "appcache" / "appinfo.vdf";
     std::ifstream f(appInfoPath, std::ios::binary);
-    if (!f) return {};
+    if (!f) return false;
 
     uint8_t hdr[16];
-    if (!f.read(reinterpret_cast<char*>(hdr), 16)) return {};
+    if (!f.read(reinterpret_cast<char*>(hdr), 16)) return false;
     uint32_t magic = hdr[0] | (hdr[1] << 8) | (hdr[2] << 16) | (hdr[3] << 24);
-    if (magic != 0x07564429) return {};
+    if (magic != 0x07564429) return false;
     uint64_t stringOffset = (uint64_t)(hdr[8] | (hdr[9] << 8) | (hdr[10] << 16) | (hdr[11] << 24))
                           | ((uint64_t)(hdr[12] | (hdr[13] << 8) | (hdr[14] << 16) | (hdr[15] << 24)) << 32);
 
@@ -188,35 +333,34 @@ static std::string GetAppNameFromAppInfo(const std::string& steamPath, uint32_t 
         if (!f.read(reinterpret_cast<char*>(rec + 4), 4)) break;
         uint32_t size = rec[4] | (rec[5] << 8) | (rec[6] << 16) | (rec[7] << 24);
         if (size == 0) break;
-
         if (recordAppId != appId) {
             f.seekg(size, std::ios::cur);
             continue;
         }
-        if (size < 60 || size > 4 * 1024 * 1024) return {};
+        if (size < 60 || size > 4 * 1024 * 1024) return false;
 
         auto savedPos = f.tellg();
         f.seekg(static_cast<std::streamoff>(stringOffset), std::ios::beg);
-        if (!f) return {};
+        if (!f) return false;
         uint8_t stHdr[4];
-        if (!f.read(reinterpret_cast<char*>(stHdr), 4)) return {};
+        if (!f.read(reinterpret_cast<char*>(stHdr), 4)) return false;
         uint32_t stringCount = stHdr[0] | (stHdr[1] << 8) | (stHdr[2] << 16) | (stHdr[3] << 24);
-        if (stringCount > kMaxAppInfoStrings) return {};
+        if (stringCount > kMaxAppInfoStrings) return false;
 
         auto stStart = f.tellg();
         f.seekg(0, std::ios::end);
         auto stEnd = f.tellg();
-        if (stStart < 0 || stEnd < stStart) return {};
+        if (stStart < 0 || stEnd < stStart) return false;
         auto stSize64 = static_cast<uint64_t>(stEnd - stStart);
-        if (stSize64 > kMaxAppInfoBytes) return {};
+        if (stSize64 > kMaxAppInfoBytes) return false;
         f.seekg(stStart);
         size_t stSize = static_cast<size_t>(stSize64);
         std::vector<uint8_t> stBytes;
-        try { stBytes.resize(stSize); } catch (...) { return {}; }
-        if (!f.read(reinterpret_cast<char*>(stBytes.data()), stSize)) return {};
+        try { stBytes.resize(stSize); } catch (...) { return false; }
+        if (!f.read(reinterpret_cast<char*>(stBytes.data()), stSize)) return false;
 
         std::vector<std::string> strings;
-        try { strings.reserve(stringCount); } catch (...) { return {}; }
+        try { strings.reserve(stringCount); } catch (...) { return false; }
         size_t stOff = 0;
         for (uint32_t i = 0; i < stringCount && stOff < stBytes.size(); ++i)
             strings.push_back(ReadCStringFromBytes(stBytes, stOff));
@@ -225,20 +369,34 @@ static std::string GetAppNameFromAppInfo(const std::string& steamPath, uint32_t 
         f.seekg(60, std::ios::cur);
         uint32_t kvSize = size - 60;
         std::vector<uint8_t> kv;
-        try { kv.resize(kvSize); } catch (...) { return {}; }
-        if (!f.read(reinterpret_cast<char*>(kv.data()), kvSize)) return {};
+        try { kv.resize(kvSize); } catch (...) { return false; }
+        if (!f.read(reinterpret_cast<char*>(kv.data()), kvSize)) return false;
 
         size_t kvOffset = 0;
         auto tree = ParseAppInfoKV(kv, kvOffset, strings);
-        const auto* appInfo = FindChild(tree, "appinfo");
-        if (!appInfo) return {};
-        const auto* common = FindChild(appInfo->children, "common");
-        if (!common) return {};
-        const auto* name = FindChild(common->children, "name");
-        if (name && name->hasString && !name->stringValue.empty())
-            return name->stringValue;
-        return {};
+        if (!FindChild(tree, "appinfo")) return false;
+        outTree = std::move(tree);
+        return true;
     }
+    return false;
+}
+
+static bool LoadAppInfoTreeForApp(const std::string& steamPath, uint32_t appId,
+                                  std::vector<AppInfoKVNode>& outTree) {
+    if (LoadShardedAppInfoTree(steamPath, appId, outTree)) return true;
+    return ReadOldAppInfoTree(steamPath, appId, outTree);
+}
+
+static std::string GetAppNameFromAppInfo(const std::string& steamPath, uint32_t appId) {
+    std::vector<AppInfoKVNode> tree;
+    if (!LoadAppInfoTreeForApp(steamPath, appId, tree)) return {};
+    const auto* appInfo = FindChild(tree, "appinfo");
+    if (!appInfo) return {};
+    const auto* common = FindChild(appInfo->children, "common");
+    if (!common) return {};
+    const auto* name = FindChild(common->children, "name");
+    if (name && name->hasString && !name->stringValue.empty())
+        return name->stringValue;
     return {};
 }
 
@@ -263,7 +421,7 @@ static std::string BuildSteamCloudDocumentsPath(const std::string& steamPath,
 #endif
 }
 
-// AutoCloud rules loading
+// AutoCloud rules loading (legacy appinfo.vdf or appinfo_XX.vdf shards)
 
 // Check compat.vdf to detect Proton (matches CCompatManager::LoadPlatformOverrideCache).
 static AutoCloudEffectivePlatform DetectEffectivePlatform(const std::string& steamPath, uint32_t appId,
@@ -337,8 +495,145 @@ static AutoCloudEffectivePlatform DetectEffectivePlatform(const std::string& ste
 #endif
 }
 
+static std::vector<AutoCloudRuleNative> ParseAutoCloudRulesFromTree(
+    const std::vector<AppInfoKVNode>& tree, uint32_t appId,
+    AutoCloudEffectivePlatform effectivePlatform) {
+    std::vector<AutoCloudRuleNative> rules;
+    const auto* appInfo = FindChild(tree, "appinfo");
+    if (!appInfo) return rules;
+    const auto* ufs = FindChild(appInfo->children, "ufs");
+    if (!ufs) return rules;
+    const auto* savefiles = FindChild(ufs->children, "savefiles");
+    if (!savefiles) return rules;
+
+    std::vector<AutoCloudRootOverrideNative> overrides;
+    const auto* rootoverrides = FindChild(ufs->children, "rootoverrides");
+    if (rootoverrides) {
+        for (const auto& entry : rootoverrides->children) {
+            AutoCloudRootOverrideNative overrideRule;
+            const auto* root = FindChild(entry.children, "root");
+            const auto* os = FindChild(entry.children, "os");
+            const auto* osCompare = FindChild(entry.children, "oscompare");
+            const auto* useInstead = FindChild(entry.children, "useinstead");
+            const auto* addPath = FindChild(entry.children, "addpath");
+            overrideRule.root = root && root->hasString ? root->stringValue : "";
+            overrideRule.os = os && os->hasString ? os->stringValue : "";
+            overrideRule.osCompare = osCompare && osCompare->hasString ? osCompare->stringValue : "";
+            overrideRule.useInstead = useInstead && useInstead->hasString ? useInstead->stringValue : "";
+            overrideRule.addPath = addPath && addPath->hasString ? addPath->stringValue : "";
+
+            const auto* transforms = FindChild(entry.children, "pathtransforms");
+            if (transforms) {
+                for (const auto& transform : transforms->children) {
+                    const auto* find = FindChild(transform.children, "find");
+                    const auto* replace = FindChild(transform.children, "replace");
+                    overrideRule.pathTransforms.emplace_back(
+                        find && find->hasString ? find->stringValue : "",
+                        replace && replace->hasString ? replace->stringValue : "");
+                }
+            }
+
+            if (!overrideRule.root.empty() &&
+                (!overrideRule.useInstead.empty() || !overrideRule.addPath.empty() ||
+                 !overrideRule.pathTransforms.empty())) {
+                LOG("GetAutoCloudFileList: app %u parsed override root='%s' os='%s' oscompare='%s' useinstead='%s'",
+                    appId, overrideRule.root.c_str(), overrideRule.os.c_str(),
+                    overrideRule.osCompare.c_str(), overrideRule.useInstead.c_str());
+                overrides.push_back(std::move(overrideRule));
+            }
+        }
+    }
+
+    for (const auto& entry : savefiles->children) {
+        AutoCloudRuleNative rule;
+        const auto* root = FindChild(entry.children, "root");
+        const auto* path = FindChild(entry.children, "path");
+        const auto* pattern = FindChild(entry.children, "pattern");
+        const auto* recursive = FindChild(entry.children, "recursive");
+        rule.root = root && root->hasString ? root->stringValue : "";
+        rule.cloudRoot = rule.root;
+        rule.path = path && path->hasString ? path->stringValue : "";
+        rule.resolvedPath = rule.path;
+        rule.pattern = pattern && pattern->hasString ? pattern->stringValue : "*";
+        rule.recursive = recursive && recursive->hasInt && recursive->intValue != 0;
+
+        const auto* platforms = FindChild(entry.children, "platforms");
+        if (platforms) {
+            uint32_t mask = 0;
+            for (const auto& plat : platforms->children) {
+                if (plat.hasString) mask |= ParseAutoCloudPlatformMask(plat.stringValue);
+            }
+            rule.platforms = mask;
+        }
+
+        const auto* excludes = FindChild(entry.children, "exclude");
+        if (excludes) {
+            if (excludes->hasString && !excludes->stringValue.empty()) {
+                rule.excludes.push_back(excludes->stringValue);
+            }
+            for (const auto& ex : excludes->children) {
+                if (ex.hasString && !ex.stringValue.empty()) {
+                    rule.excludes.push_back(ex.stringValue);
+                }
+            }
+        }
+
+        const auto* siblings = FindChild(entry.children, "siblings");
+        if (siblings && siblings->hasString && !siblings->stringValue.empty()) {
+            rule.siblings = ParseAutoCloudSiblings(siblings->stringValue);
+            if (rule.siblings.size() > 32) {
+                LOG("LoadAutoCloudRules: app %u rule root='%s' path='%s' has %zu siblings "
+                    "after safety filter (unusually large; proceeding without cap)",
+                    appId, rule.root.c_str(), rule.path.c_str(), rule.siblings.size());
+            }
+        }
+
+        // Apply rootoverrides per effective platform.
+#ifdef _WIN32
+        ApplyRootOverridesForPlatform(rule, overrides, effectivePlatform);
+#else
+        if (effectivePlatform == AutoCloudEffectivePlatform::Windows) {
+            // Proton: only apply Linux overrides that reference the compatdata prefix.
+            bool hasProtonOverride = false;
+            for (const auto& overrideRule : overrides) {
+                if (AutoCloudUtil::IsLinuxOS(overrideRule.os) &&
+                    _stricmp(rule.root.c_str(), overrideRule.root.c_str()) == 0) {
+                    // Check if addPath contains Proton prefix indicators
+                    if (overrideRule.addPath.find("compatdata") != std::string::npos ||
+                        overrideRule.addPath.find("/pfx/") != std::string::npos) {
+                        hasProtonOverride = true;
+                        break;
+                    }
+                }
+            }
+            if (hasProtonOverride) {
+                // Apply; has Proton-specific paths
+                ApplyRootOverridesForPlatform(rule, overrides, AutoCloudEffectivePlatform::Linux);
+            }
+            // Skip; GetFileList maps Windows roots to Proton prefix
+        } else {
+            // Native Linux: apply Linux rootoverrides
+            ApplyRootOverridesForPlatform(rule, overrides, AutoCloudEffectivePlatform::Linux);
+        }
+#endif
+        rules.push_back(std::move(rule));
+    }
+    return rules;
+}
+
+static std::vector<AutoCloudRuleNative> LoadAutoCloudRulesFromShardedCache(
+    const std::string& steamPath, uint32_t appId, AutoCloudEffectivePlatform effectivePlatform) {
+    std::vector<AppInfoKVNode> tree;
+    if (!LoadShardedAppInfoTree(steamPath, appId, tree)) return {};
+    return ParseAutoCloudRulesFromTree(tree, appId, effectivePlatform);
+}
+
 static std::vector<AutoCloudRuleNative> LoadAutoCloudRules(const std::string& steamPath, uint32_t appId,
                                                            AutoCloudEffectivePlatform effectivePlatform) {
+    std::vector<AppInfoKVNode> shardedTree;
+    if (LoadShardedAppInfoTree(steamPath, appId, shardedTree))
+        return ParseAutoCloudRulesFromTree(shardedTree, appId, effectivePlatform);
+
     std::vector<AutoCloudRuleNative> rules;
 
     // Cache key includes effective platform so Proton vs native don't collide
@@ -350,9 +645,12 @@ static std::vector<AutoCloudRuleNative> LoadAutoCloudRules(const std::string& st
     auto appInfoMtime = std::filesystem::last_write_time(appInfoPath, mtimeEc);
     auto appInfoSize = std::filesystem::file_size(appInfoPath, sizeEc);
     if (mtimeEc || sizeEc) {
-        LOG("GetAutoCloudFileList: failed to stat appinfo.vdf: %s",
-            (mtimeEc ? mtimeEc : sizeEc).message().c_str());
-        return rules;
+        // Current Steam keeps appinfo in appcache/appinfo/appinfo_XX.vdf shards.
+        auto sharded = LoadAutoCloudRulesFromShardedCache(steamPath, appId, effectivePlatform);
+        if (!sharded.empty()) return sharded;
+        LOG("GetAutoCloudFileList: appinfo cache unavailable for app %u (%s)",
+            appId, (mtimeEc ? mtimeEc : sizeEc).message().c_str());
+        return sharded;
     }
     if (appInfoSize > kMaxAppInfoBytes) {
         LOG("GetAutoCloudFileList: appinfo.vdf too large: %llu bytes", (unsigned long long)appInfoSize);
@@ -450,131 +748,14 @@ static std::vector<AutoCloudRuleNative> LoadAutoCloudRules(const std::string& st
         std::vector<uint8_t> kv(bytes.begin() + offset + 60, bytes.begin() + offset + size);
         size_t kvOffset = 0;
         auto tree = ParseAppInfoKV(kv, kvOffset, strings);
-        const auto* appInfo = FindChild(tree, "appinfo");
-        if (!appInfo) return rules;
-        const auto* ufs = FindChild(appInfo->children, "ufs");
-        if (!ufs) return rules;
-        const auto* savefiles = FindChild(ufs->children, "savefiles");
-        if (!savefiles) return rules;
-
-        std::vector<AutoCloudRootOverrideNative> overrides;
-        const auto* rootoverrides = FindChild(ufs->children, "rootoverrides");
-        if (rootoverrides) {
-            for (const auto& entry : rootoverrides->children) {
-                AutoCloudRootOverrideNative overrideRule;
-                const auto* root = FindChild(entry.children, "root");
-                const auto* os = FindChild(entry.children, "os");
-                const auto* osCompare = FindChild(entry.children, "oscompare");
-                const auto* useInstead = FindChild(entry.children, "useinstead");
-                const auto* addPath = FindChild(entry.children, "addpath");
-                overrideRule.root = root && root->hasString ? root->stringValue : "";
-                overrideRule.os = os && os->hasString ? os->stringValue : "";
-                overrideRule.osCompare = osCompare && osCompare->hasString ? osCompare->stringValue : "";
-                overrideRule.useInstead = useInstead && useInstead->hasString ? useInstead->stringValue : "";
-                overrideRule.addPath = addPath && addPath->hasString ? addPath->stringValue : "";
-
-                const auto* transforms = FindChild(entry.children, "pathtransforms");
-                if (transforms) {
-                    for (const auto& transform : transforms->children) {
-                        const auto* find = FindChild(transform.children, "find");
-                        const auto* replace = FindChild(transform.children, "replace");
-                        overrideRule.pathTransforms.emplace_back(
-                            find && find->hasString ? find->stringValue : "",
-                            replace && replace->hasString ? replace->stringValue : "");
-                    }
-                }
-
-                if (!overrideRule.root.empty() &&
-                    (!overrideRule.useInstead.empty() || !overrideRule.addPath.empty() ||
-                     !overrideRule.pathTransforms.empty())) {
-                    LOG("GetAutoCloudFileList: app %u parsed override root='%s' os='%s' oscompare='%s' useinstead='%s'",
-                        appId, overrideRule.root.c_str(), overrideRule.os.c_str(),
-                        overrideRule.osCompare.c_str(), overrideRule.useInstead.c_str());
-                    overrides.push_back(std::move(overrideRule));
-                }
-            }
-        }
-
-        for (const auto& entry : savefiles->children) {
-            AutoCloudRuleNative rule;
-            const auto* root = FindChild(entry.children, "root");
-            const auto* path = FindChild(entry.children, "path");
-            const auto* pattern = FindChild(entry.children, "pattern");
-            const auto* recursive = FindChild(entry.children, "recursive");
-            rule.root = root && root->hasString ? root->stringValue : "";
-            rule.cloudRoot = rule.root;
-            rule.path = path && path->hasString ? path->stringValue : "";
-            rule.resolvedPath = rule.path;
-            rule.pattern = pattern && pattern->hasString ? pattern->stringValue : "*";
-            rule.recursive = recursive && recursive->hasInt && recursive->intValue != 0;
-
-            const auto* platforms = FindChild(entry.children, "platforms");
-            if (platforms) {
-                uint32_t mask = 0;
-                for (const auto& plat : platforms->children) {
-                    if (plat.hasString) mask |= ParseAutoCloudPlatformMask(plat.stringValue);
-                }
-                rule.platforms = mask;
-            }
-
-            const auto* excludes = FindChild(entry.children, "exclude");
-            if (excludes) {
-                if (excludes->hasString && !excludes->stringValue.empty()) {
-                    rule.excludes.push_back(excludes->stringValue);
-                }
-                for (const auto& ex : excludes->children) {
-                    if (ex.hasString && !ex.stringValue.empty()) {
-                        rule.excludes.push_back(ex.stringValue);
-                    }
-                }
-            }
-
-            const auto* siblings = FindChild(entry.children, "siblings");
-            if (siblings && siblings->hasString && !siblings->stringValue.empty()) {
-                rule.siblings = ParseAutoCloudSiblings(siblings->stringValue);
-                if (rule.siblings.size() > 32) {
-                    LOG("LoadAutoCloudRules: app %u rule root='%s' path='%s' has %zu siblings "
-                        "after safety filter (unusually large; proceeding without cap)",
-                        appId, rule.root.c_str(), rule.path.c_str(), rule.siblings.size());
-                }
-            }
-
-            // Apply rootoverrides per effective platform.
-#ifdef _WIN32
-            ApplyRootOverridesForPlatform(rule, overrides, effectivePlatform);
-#else
-            if (effectivePlatform == AutoCloudEffectivePlatform::Windows) {
-                // Proton: only apply Linux overrides that reference the compatdata prefix.
-                bool hasProtonOverride = false;
-                for (const auto& overrideRule : overrides) {
-                    if (AutoCloudUtil::IsLinuxOS(overrideRule.os) &&
-                        _stricmp(rule.root.c_str(), overrideRule.root.c_str()) == 0) {
-                        // Check if addPath contains Proton prefix indicators
-                        if (overrideRule.addPath.find("compatdata") != std::string::npos ||
-                            overrideRule.addPath.find("/pfx/") != std::string::npos) {
-                            hasProtonOverride = true;
-                            break;
-                        }
-                    }
-                }
-                if (hasProtonOverride) {
-                    // Apply; has Proton-specific paths
-                    ApplyRootOverridesForPlatform(rule, overrides, AutoCloudEffectivePlatform::Linux);
-                }
-                // Skip; GetFileList maps Windows roots to Proton prefix
-            } else {
-                // Native Linux: apply Linux rootoverrides
-                ApplyRootOverridesForPlatform(rule, overrides, AutoCloudEffectivePlatform::Linux);
-            }
-#endif
-            rules.push_back(std::move(rule));
-        }
-        cacheRules(rules);
-        return rules;
+        auto parsed = ParseAutoCloudRulesFromTree(tree, appId, effectivePlatform);
+        cacheRules(parsed);
+        return parsed;
     }
 
-    cacheRules(rules);
-    return rules;
+    auto sharded = LoadAutoCloudRulesFromShardedCache(steamPath, appId, effectivePlatform);
+    cacheRules(sharded);
+    return sharded;
 }
 
 // SHA1 for files
@@ -1119,97 +1300,46 @@ std::vector<AutoCloudUtil::AutoCloudRuleNative> GetRules(
 
 std::vector<AutoCloudUtil::AutoCloudRootOverrideNative> GetRootOverrides(
     const std::string& steamPath, uint32_t appId) {
-
     std::vector<AutoCloudUtil::AutoCloudRootOverrideNative> result;
 
-    std::filesystem::path appInfoPath = FileUtil::Utf8ToPath(steamPath) / "appcache" / "appinfo.vdf";
-    std::error_code statEc;
-    auto appInfoSize = std::filesystem::file_size(appInfoPath, statEc);
-    if (statEc || appInfoSize > kMaxAppInfoBytes) return result;
+    std::vector<AppInfoKVNode> tree;
+    if (!LoadAppInfoTreeForApp(steamPath, appId, tree)) return result;
+    const auto* appInfo = FindChild(tree, "appinfo");
+    if (!appInfo) return result;
+    const auto* ufs = FindChild(appInfo->children, "ufs");
+    if (!ufs) return result;
+    const auto* rootoverrides = FindChild(ufs->children, "rootoverrides");
+    if (!rootoverrides) return result;
 
-    std::ifstream f(appInfoPath, std::ios::binary | std::ios::ate);
-    if (!f) return result;
+    for (const auto& entry : rootoverrides->children) {
+        AutoCloudUtil::AutoCloudRootOverrideNative overrideRule;
+        const auto* root = FindChild(entry.children, "root");
+        const auto* os = FindChild(entry.children, "os");
+        const auto* osCompare = FindChild(entry.children, "oscompare");
+        const auto* useInstead = FindChild(entry.children, "useinstead");
+        const auto* addPath = FindChild(entry.children, "addpath");
+        overrideRule.root = root && root->hasString ? root->stringValue : "";
+        overrideRule.os = os && os->hasString ? os->stringValue : "";
+        overrideRule.osCompare = osCompare && osCompare->hasString ? osCompare->stringValue : "";
+        overrideRule.useInstead = useInstead && useInstead->hasString ? useInstead->stringValue : "";
+        overrideRule.addPath = addPath && addPath->hasString ? addPath->stringValue : "";
 
-    auto fileSize = f.tellg();
-    if (fileSize < 16 || static_cast<uintmax_t>(fileSize) > kMaxAppInfoBytes) return result;
-    f.seekg(0, std::ios::beg);
-    std::vector<uint8_t> bytes((size_t)fileSize);
-    if (!f.read(reinterpret_cast<char*>(bytes.data()), fileSize)) return result;
-
-    size_t offset = 0;
-    uint32_t magic = 0, universe = 0, stringOffsetLo = 0, stringOffsetHi = 0;
-    if (!ReadU32(bytes, offset, magic) || !ReadU32(bytes, offset, universe) ||
-        !ReadU32(bytes, offset, stringOffsetLo) || !ReadU32(bytes, offset, stringOffsetHi)) {
-        return result;
-    }
-    uint64_t stringOffset = ((uint64_t)stringOffsetHi << 32) | stringOffsetLo;
-    if (magic != 0x07564429 || stringOffset >= bytes.size() || stringOffset > SIZE_MAX) return result;
-
-    size_t stringTableOffset = static_cast<size_t>(stringOffset);
-    size_t st = stringTableOffset;
-    uint32_t stringCount = 0;
-    if (!ReadU32(bytes, st, stringCount)) return result;
-    if (stringCount > bytes.size() - st || stringCount > kMaxAppInfoStrings) return result;
-
-    std::vector<std::string> strings;
-    try { strings.reserve(stringCount); } catch (...) { return result; }
-    for (uint32_t i = 0; i < stringCount && st < bytes.size(); ++i) {
-        strings.push_back(ReadCStringFromBytes(bytes, st));
-    }
-
-    offset = 16;
-    while (offset + 8 <= stringTableOffset) {
-        uint32_t recordAppId = 0, size = 0;
-        if (!ReadU32(bytes, offset, recordAppId)) break;
-        if (recordAppId == 0) break;
-        if (!ReadU32(bytes, offset, size)) break;
-        if (size == 0 || offset + size > stringTableOffset) break;
-
-        if (recordAppId != appId) { offset += size; continue; }
-
-        if (size < 60) return result;
-        std::vector<uint8_t> kv(bytes.begin() + offset + 60, bytes.begin() + offset + size);
-        size_t kvOffset = 0;
-        auto tree = ParseAppInfoKV(kv, kvOffset, strings);
-        const auto* appInfo = FindChild(tree, "appinfo");
-        if (!appInfo) return result;
-        const auto* ufs = FindChild(appInfo->children, "ufs");
-        if (!ufs) return result;
-
-        const auto* rootoverrides = FindChild(ufs->children, "rootoverrides");
-        if (!rootoverrides) return result;
-
-        for (const auto& entry : rootoverrides->children) {
-            AutoCloudUtil::AutoCloudRootOverrideNative overrideRule;
-            const auto* root = FindChild(entry.children, "root");
-            const auto* os = FindChild(entry.children, "os");
-            const auto* osCompare = FindChild(entry.children, "oscompare");
-            const auto* useInstead = FindChild(entry.children, "useinstead");
-            const auto* addPath = FindChild(entry.children, "addpath");
-            overrideRule.root = root && root->hasString ? root->stringValue : "";
-            overrideRule.os = os && os->hasString ? os->stringValue : "";
-            overrideRule.osCompare = osCompare && osCompare->hasString ? osCompare->stringValue : "";
-            overrideRule.useInstead = useInstead && useInstead->hasString ? useInstead->stringValue : "";
-            overrideRule.addPath = addPath && addPath->hasString ? addPath->stringValue : "";
-
-            const auto* transforms = FindChild(entry.children, "pathtransforms");
-            if (transforms) {
-                for (const auto& transform : transforms->children) {
-                    const auto* find = FindChild(transform.children, "find");
-                    const auto* replace = FindChild(transform.children, "replace");
-                    overrideRule.pathTransforms.emplace_back(
-                        find && find->hasString ? find->stringValue : "",
-                        replace && replace->hasString ? replace->stringValue : "");
-                }
-            }
-
-            if (!overrideRule.root.empty() &&
-                (!overrideRule.useInstead.empty() || !overrideRule.addPath.empty() ||
-                 !overrideRule.pathTransforms.empty())) {
-                result.push_back(std::move(overrideRule));
+        const auto* transforms = FindChild(entry.children, "pathtransforms");
+        if (transforms) {
+            for (const auto& transform : transforms->children) {
+                const auto* find = FindChild(transform.children, "find");
+                const auto* replace = FindChild(transform.children, "replace");
+                overrideRule.pathTransforms.emplace_back(
+                    find && find->hasString ? find->stringValue : "",
+                    replace && replace->hasString ? replace->stringValue : "");
             }
         }
-        return result;
+
+        if (!overrideRule.root.empty() &&
+            (!overrideRule.useInstead.empty() || !overrideRule.addPath.empty() ||
+             !overrideRule.pathTransforms.empty())) {
+            result.push_back(std::move(overrideRule));
+        }
     }
     return result;
 }

@@ -9,7 +9,7 @@
 #define CHECK(x) do { if (!(x)) { qCritical("WebDAV UI check failed: %s", #x); return 1; } } while (0)
 
 int main(int argc, char** argv) {
-    CHECK(argc == 3 && qEnvironmentVariableIsSet("CR_DAV_TEST_SANDBOX"));
+    CHECK((argc == 3 || argc == 4) && qEnvironmentVariableIsSet("CR_DAV_TEST_SANDBOX"));
     QGuiApplication app(argc, argv);
     Backend backend;
     OAuthService oauth;
@@ -24,9 +24,10 @@ int main(int argc, char** argv) {
     auto combo = page->findChild<QObject*>("providerCombo");
     auto endpoint = page->findChild<QObject*>("davEndpoint");
     auto anon = page->findChild<QObject*>("davAnonymous");
+    auto allowHttp = page->findChild<QObject*>("davAllowHttp");
     auto save = page->findChild<QObject*>("providerSave");
     auto test = page->findChild<QObject*>("davTest");
-    CHECK(combo && endpoint && anon && save && test);
+    CHECK(combo && endpoint && anon && allowHttp && save && test);
     int idx = combo->property("count").toInt() - 1;
     combo->setProperty("currentIndex", idx);
     CHECK(QMetaObject::invokeMethod(combo, "activated", Q_ARG(int, idx)));
@@ -52,6 +53,17 @@ int main(int argc, char** argv) {
     CHECK(backend.providerAuthenticated() && !backend.webDavProfile().isEmpty());
     auto previous = backend.webDavProfile();
     CHECK(click(save, argv[2], false, false) && backend.webDavProfile() == previous);
+    if (argc == 4) {
+        CHECK(!allowHttp->property("checked").toBool());
+        CHECK(click(save, argv[3], false, false) && backend.webDavProfile() == previous);
+        allowHttp->setProperty("checked", true);
+        CHECK(click(save, argv[3], true, true));
+        previous = backend.webDavProfile();
+        CHECK(previous.value("allow_insecure_http").toBool());
+        CHECK(allowHttp->property("checked").toBool());
+        endpoint->setProperty("text", QString::fromUtf8(argv[1]));
+        CHECK(!allowHttp->property("checked").toBool());
+    }
     Backend reloaded;
     CHECK(reloaded.providerName() == "webdav" && reloaded.webDavProfile() == previous);
     reloaded.setProviderName("local");

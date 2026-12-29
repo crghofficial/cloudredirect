@@ -12,10 +12,11 @@
 
 ## 要求与排错
 
-- 远程服务要求 HTTPS 和可信证书，仅回环地址允许 HTTP。请提供可直接访问的 DAV 端点，避免网页登录地址、重定向入口和含凭据或查询参数的链接。支持匿名或 HTTP Basic，建议使用限定存档目录权限的应用专用账户。
+- 推荐 HTTPS，始终校验服务器证书。回环地址可直接使用 HTTP。局域网 NAS 等非回环地址输入 `http://` 后，须勾选 **允许非回环 HTTP（仅限可信网络）**。保存后此选项随当前配置保留，修改服务器地址后需要重新确认。CLI 的对应布尔字段是 `allow_insecure_http`，默认关闭。
+- **HTTP 以明文传输存档和认证信息。** 同一路径上的第三方可能获取凭据或篡改存档。请提供可直接访问的 DAV 端点，避免网页登录地址、重定向入口和含凭据或查询参数的链接。支持匿名或 HTTP Basic，建议使用限定存档目录权限的应用专用账户。
 - 服务需支持 `PROPFIND`（Depth 0/1）、`MKCOL`、`PUT`、`GET`、`DELETE`、`HEAD`，并正确返回 DAV 多状态 XML。需要 Expat（`libexpat.so.1`）解析响应。遇到部分目录失败、异常响应或根目录不可用时，同步应停止并保留本地数据。
 - 密码通过标准输入交给本机 CLI，并用 `libsecret-1.so.0` 存入桌面 Secret Service。使用 KDE 时需启用兼容的 Secret Service，或使用 GNOME Keyring。服务不可用时不回退到明文文件。服务器、目录或用户名变化后需重新输入密码。相同配置可留空沿用已保存条目。
-- `$XDG_CONFIG_HOME/CloudRedirect/webdav.json`（默认 `~/.config/CloudRedirect/webdav.json`）只保存服务器、目录、用户名和匿名标记。切换提供商会保留该配置；如需彻底移除授权，请同时在系统密钥环中删除对应的 `CloudRedirect WebDAV` 条目。
+- `$XDG_CONFIG_HOME/CloudRedirect/webdav.json`（默认 `~/.config/CloudRedirect/webdav.json`）只保存服务器、目录、用户名、匿名标记和 HTTP 许可选项。切换提供商会保留该配置；如需彻底移除授权，请同时在系统密钥环中删除对应的 `CloudRedirect WebDAV` 条目。
 - 401 表示登录失败，403 通常表示路径或权限有问题。检查是否能列目录、新建目录、上传、下载和删除文件。没有测试真实账号、特定网盘服务或真实游戏的端到端同步。
 
 ## 从源码复测

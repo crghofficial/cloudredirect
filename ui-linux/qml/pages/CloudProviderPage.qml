@@ -27,6 +27,7 @@ Page {
         var profile = backend.webDavProfile()
         davSaved = !!profile.endpoint
         davEndpoint.text = profile.endpoint || ""
+        davAllowHttp.checked = profile.allow_insecure_http === true
         davDirectory.text = profile.directory || "CloudRedirect/"
         davUser.text = profile.username || ""
         davAnonymous.checked = profile.anonymous === true
@@ -38,7 +39,7 @@ Page {
         saving = true
         statusText.text = "正在验证 WebDAV 读写权限…"
         backend.configureWebDav(davEndpoint.text, davDirectory.text, davUser.text,
-                                davPassword.text, davAnonymous.checked, save)
+                                davPassword.text, davAnonymous.checked, davAllowHttp.checked, save)
     }
     
     // Track auth state locally so bindings update when settingsChanged fires
@@ -413,8 +414,21 @@ Page {
                         id: davEndpoint
                         objectName: "davEndpoint"
                         placeholderText: "https://dav.example.com/dav/"
+                        onTextChanged: davAllowHttp.checked = false
                         Layout.fillWidth: true
                         selectByMouse: true
+                    }
+                    CheckBox {
+                        id: davAllowHttp
+                        objectName: "davAllowHttp"
+                        visible: davEndpoint.text.trim().startsWith("http://")
+                        text: "允许非回环 HTTP（仅限可信网络）"
+                    }
+                    Label {
+                        visible: davAllowHttp.visible
+                        text: "HTTP 不加密。网络中的其他人可能读取或修改存档，也可能获取用户名和密码。建议优先使用 HTTPS。"
+                        wrapMode: Text.WordWrap
+                        Layout.fillWidth: true
                     }
                     Label { text: "远程存档子目录（不存在时自动创建）" }
                     TextField {
@@ -443,7 +457,7 @@ Page {
                         Layout.fillWidth: true
                     }
                     Label {
-                        text: "使用 HTTPS 并校验证书。密码仅保存到系统密钥环。测试会在该目录中写入、读回并删除临时文件。"
+                        text: "HTTPS 始终校验证书。密码仅保存到系统密钥环。测试会在该目录中写入、读回并删除临时文件。"
                         wrapMode: Text.WordWrap
                         Layout.fillWidth: true
                         opacity: 0.8

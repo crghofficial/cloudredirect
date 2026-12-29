@@ -10,7 +10,7 @@ import socket
 import subprocess
 import tempfile
 import threading
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlsplit
 from xml.sax.saxutils import escape
 
 
@@ -28,7 +28,14 @@ class Dav(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def handle_dav(self):
-        path = unquote(self.path)
+        # The fixture terminates absolute-form requests itself. No DNS lookup
+        # or forwarding to a real LAN server is needed for HTTP policy tests.
+        target = urlsplit(self.path)
+        if target.netloc and target.netloc != 'webdav.test':
+            return self.reply(400)
+        if target.netloc:
+            self.server.remote_calls += 1
+        path = unquote(target.path)
         method = self.command
         files, dirs = self.server.files, self.server.dirs
         body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
@@ -110,6 +117,7 @@ def server(root, real):
         srv = http.server.HTTPServer(('127.0.0.1', 0), Dav)
         srv.dirs, srv.files, srv.fault = {'/dav/', '/auth/'}, {}, None
         srv.shared_mkdirs = 0
+        srv.remote_calls = 0
         srv.auth = 'Basic ' + base64.b64encode(b'test:<TEST_ONLY>').decode()
         port, start, stop = srv.server_port, srv.serve_forever, srv.shutdown
     t = threading.Thread(target=start, daemon=True)
@@ -129,6 +137,9 @@ def exercise(args, home, srv, url):
            'QT_QPA_PLATFORM': 'offscreen', 'CR_BUNDLED_CLI': str(args.cli.resolve()),
            'CR_DAV_TEST_SANDBOX': '1', 'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/nonexistent'}
     profile = {'endpoint': url + '/dav/', 'directory': '档案 +/CR/', 'anonymous': True}
+    remote_url = 'http://webdav.test/dav/'
+    if not args.real:
+        env.update(http_proxy=url, NO_PROXY='127.0.0.1,localhost')
     file = home / 'cfg/CloudRedirect/webdav.json'
 
     def cli(cmd, *extra, draft=None, ok=True):
@@ -138,7 +149,10 @@ def exercise(args, home, srv, url):
         return json.loads(run.stdout)
 
     if args.ui:
-        subprocess.run([args.ui, url + '/dav/', url + '/denied/'], env=env, check=True, timeout=50)
+        endpoints = [url + '/dav/', url + '/denied/']
+        if not args.real:
+            endpoints.append(remote_url)
+        subprocess.run([args.ui, *endpoints], env=env, check=True, timeout=50)
         assert file.exists()
         file.unlink()
     cli('webdav-test', draft=profile)
@@ -160,6 +174,19 @@ def exercise(args, home, srv, url):
             keyring_roundtrip(args, auth, env)
         print('WsgiDAV round trip passed')
         return
+
+    calls = srv.remote_calls
+    remote = profile | {'endpoint': remote_url}
+    for opt in ({}, {'allow_insecure_http': False}, {'allow_insecure_http': 'true'}):
+        assert 'HTTP' in cli('webdav-save', draft=remote | opt, ok=False)['error']
+    assert srv.remote_calls == calls, 'no request before explicit HTTP consent'
+    cli('webdav-save', draft=remote | {'allow_insecure_http': True})
+    assert srv.remote_calls > calls
+    # A fresh CLI process must honor the saved choice and reach the service.
+    calls = srv.remote_calls
+    assert cli('list-remote-app-ids', 'webdav', '123')['app_ids'] == ['456']
+    assert srv.remote_calls > calls
+    cli('webdav-save', draft=profile)
 
     # A bound but non-listening loopback socket deterministically refuses connections.
     with socket.socket() as offline:

@@ -75,14 +75,15 @@ std::string WebDavProvider::Open(const Json::Value& profile, std::string passwor
     bool anonymous = profile["anonymous"].boolean();
     if (HasControls(endpoint) || endpoint.find_first_of("?#\\") != std::string::npos ||
         (!endpoint.starts_with("https://") && !endpoint.starts_with("http://")))
-        return "请输入 HTTPS WebDAV 地址，不要包含查询参数或片段。";
+        return "请输入 HTTP 或 HTTPS WebDAV 地址，不要包含查询参数或片段。";
     size_t begin = endpoint.find("://") + 3;
     size_t slash = endpoint.find('/', begin);
     std::string host = endpoint.substr(begin, slash - begin);
     if (host.empty() || host.find_first_of(" @%") != std::string::npos)
         return "请单独输入用户名，服务器地址中不能包含登录信息。";
-    bool localHttp = endpoint.starts_with("http://");
-    if (localHttp && !IsLoopback(host)) return "仅本机回环地址允许 HTTP，请使用 HTTPS。";
+    const bool plainHttp = endpoint.starts_with("http://");
+    if (plainHttp && !IsLoopback(host) && !profile["allow_insecure_http"].boolean())
+        return "非回环 HTTP 会明文传输凭据和存档，请改用 HTTPS 或勾选“允许非回环 HTTP”。";
     auto path = slash == std::string::npos ? "" : DecodePath(endpoint.substr(slash + 1));
     if (!ValidPath(path, true)) return "WebDAV 地址路径无效。";
     if (!path.empty() && path.back() != '/') path += '/';
@@ -106,7 +107,7 @@ std::string WebDavProvider::Open(const Json::Value& profile, std::string passwor
     http_ = CreateHttpTransport("[WebDAV]");
     if (!http_ || !http_->Init()) return "无法初始化 WebDAV 网络传输。";
     TransportOptions options{};
-    options.allowInsecureHttp = localHttp;
+    options.allowInsecureHttp = plainHttp;
     http_->SetOptions(options);
     ready_ = true;
     return {};
@@ -330,6 +331,11 @@ std::string WebDavProvider::Configure(const Json::Value& draft, const std::strin
     auto& anonymous = profile.objVal["anonymous"];
     anonymous.type = Json::Type::Bool;
     anonymous.boolVal = draft["anonymous"].boolean();
+    if (endpoint_.starts_with("http://") && draft["allow_insecure_http"].boolean()) {
+        auto& allow = profile.objVal["allow_insecure_http"];
+        allow.type = Json::Type::Bool;
+        allow.boolVal = true;
+    }
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::path(savePath).parent_path(), ec);
     if (ec || !FileUtil::AtomicWriteText(savePath, Json::Stringify(profile))) return "无法保存 WebDAV 配置。";

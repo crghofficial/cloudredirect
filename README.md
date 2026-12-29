@@ -40,7 +40,7 @@ Same rough idea on Linux, but involving a flatpak application and a library that
 - **Cloudflare R2**
 - **S3-Compatible** - AWS S3, MinIO, Backblaze B2, Wasabi, DigitalOcean Spaces, and any self-hosted S3 server.
 - **Local folder / mapped drive** - by request of literally one user.
-- **WebDAV (Linux x86-64 branch)** — HTTPS, Secret Service, read/write verification and a Chinese setup panel. [使用说明与测试方法](WEBDAV.zh-CN.md)
+- **WebDAV (Linux x86-64)** — HTTPS, Secret Service, read/write verification and a Chinese setup panel. Non-loopback HTTP requires explicit opt-in (`allow_insecure_http`) and exposes credentials and saves in transit. [使用说明与测试方法](WEBDAV.zh-CN.md)
 
 With more to come over time. 
 

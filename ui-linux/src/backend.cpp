@@ -2729,12 +2729,13 @@ QVariantMap Backend::webDavProfile() const
     const auto o = QJsonDocument::fromJson(file.readAll()).object();
     if (o.value("endpoint").toString().isEmpty() || o.value("directory").toString().isEmpty()) return {};
     return {{"endpoint", o.value("endpoint").toString()}, {"directory", o.value("directory").toString()},
-            {"username", o.value("username").toString()}, {"anonymous", o.value("anonymous").toBool()}};
+            {"username", o.value("username").toString()}, {"anonymous", o.value("anonymous").toBool()},
+            {"allow_insecure_http", o.value("allow_insecure_http").toBool()}};
 }
 
 void Backend::configureWebDav(const QString &endpoint, const QString &directory,
                               const QString &username, const QString &password,
-                              bool anonymous, bool save)
+                              bool anonymous, bool allowInsecureHttp, bool save)
 {
     const auto cli = cliExecutablePath();
     if (m_testProc || cli.isEmpty()) {
@@ -2743,7 +2744,8 @@ void Backend::configureWebDav(const QString &endpoint, const QString &directory,
     }
     const QJsonObject draft{{"endpoint", endpoint.trimmed()}, {"directory", directory.trimmed()},
                             {"username", anonymous ? QString() : username.trimmed()},
-                            {"password", anonymous ? QString() : password}, {"anonymous", anonymous}};
+                            {"password", anonymous ? QString() : password}, {"anonymous", anonymous},
+                            {"allow_insecure_http", allowInsecureHttp}};
     auto *proc = new QProcess(this);
     m_testProc = proc;
     auto finish = [this, proc](bool saved, bool ok, const QString &message) {

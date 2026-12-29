@@ -132,7 +132,7 @@ public:
     Q_INVOKABLE QVariantMap webDavProfile() const;
     Q_INVOKABLE void configureWebDav(const QString &endpoint, const QString &directory,
                                      const QString &username, const QString &password,
-                                     bool anonymous, bool save);
+                                     bool anonymous, bool allowInsecureHttp, bool save);
     // Runs `cli migrate <src> <dst>`, streaming NDJSON progress.
     Q_INVOKABLE void startMigration(const QString &src, const QString &dst);
     // Cancels an in-flight scan or migration.

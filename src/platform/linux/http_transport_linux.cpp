@@ -251,7 +251,8 @@ static HttpUtil::HttpResp CurlRequest(const char* logTag, const char* method,
 
     if (res != CURLE_OK) {
         resp.tlsFailure = IsCurlTlsFailure(res);
-        LOG("%s curl failed: %d (%s %s)", logTag, (int)res, method, url.c_str());
+        // Redirect targets may be signed download URLs. Do not log their path or query.
+        LOG("%s curl failed: %d (%s)", logTag, (int)res, method);
         return resp;
     }
 

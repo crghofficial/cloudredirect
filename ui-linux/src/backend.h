@@ -129,6 +129,10 @@ public:
     Q_INVOKABLE void scanProvider(const QString &provider);
     // Verifies a provider can reach its bucket. Emits providerTestFinished.
     Q_INVOKABLE void testProviderConnection(const QString &provider);
+    Q_INVOKABLE QVariantMap webDavProfile() const;
+    Q_INVOKABLE void configureWebDav(const QString &endpoint, const QString &directory,
+                                     const QString &username, const QString &password,
+                                     bool anonymous, bool save);
     // Runs `cli migrate <src> <dst>`, streaming NDJSON progress.
     Q_INVOKABLE void startMigration(const QString &src, const QString &dst);
     // Cancels an in-flight scan or migration.
@@ -154,6 +158,7 @@ signals:
     void migrationFinished(const QVariantMap &result);
 
     void providerTestFinished(const QString &provider, bool ok, const QString &error);
+    void webDavFinished(bool saved, bool ok, const QString &message);
 
 private:
     QString resolveTokenPath(const QString &provider) const;

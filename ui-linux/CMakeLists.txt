@@ -90,3 +90,12 @@ target_link_libraries(cloud-redirect-ui PRIVATE
 
 install(TARGETS cloud-redirect-ui DESTINATION bin)
 install(FILES dbus/org.cloudredirect.service.xml DESTINATION share/dbus-1/interfaces)
+
+option(CR_BUILD_WEBDAV_UI_TEST "Build the offscreen WebDAV integration driver" OFF)
+if(CR_BUILD_WEBDAV_UI_TEST)
+    qt_add_executable(webdav_ui_test tests/webdav_ui_test.cpp src/backend.cpp src/oauthservice.cpp)
+    target_include_directories(webdav_ui_test PRIVATE src)
+    target_compile_definitions(webdav_ui_test PRIVATE CR_VERSION="${CR_VERSION}"
+        DAV_PAGE="${CMAKE_CURRENT_SOURCE_DIR}/qml/pages/CloudProviderPage.qml")
+    target_link_libraries(webdav_ui_test PRIVATE Qt6::Quick Qt6::QuickControls2 Qt6::DBus Qt6::Network)
+endif()

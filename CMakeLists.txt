@@ -272,6 +272,32 @@ endif()
 
 enable_testing()
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT LINUX_32BIT)
+    set(CR_WEBDAV_SOURCES src/providers/webdav_provider.cpp
+        src/providers/webdav_listing.cpp src/platform/linux/webdav_keyring.cpp)
+    target_sources(cloud_redirect PRIVATE ${CR_WEBDAV_SOURCES})
+    target_compile_definitions(cloud_redirect PRIVATE CR_WEBDAV)
+    find_program(CR_DAV_PYTHON python3)
+    if(CR_DAV_PYTHON)
+        add_executable(webdav_roundtrip tests/webdav_roundtrip.cpp ${CR_WEBDAV_SOURCES}
+            src/common/json.cpp src/common/sha256_hmac.cpp src/platform/linux/platform_linux.cpp
+            src/platform/linux/http_util.cpp src/platform/linux/http_transport_linux.cpp src/platform/linux/log.cpp)
+        target_include_directories(webdav_roundtrip PRIVATE src/common src/platform/linux src/providers)
+        target_compile_definitions(webdav_roundtrip PRIVATE _GLIBCXX_USE_CXX11_ABI=0 _FILE_OFFSET_BITS=64)
+        target_link_libraries(webdav_roundtrip PRIVATE dl pthread)
+        if(CR_DEPS_PREFIX)
+            target_include_directories(webdav_roundtrip PRIVATE "${CR_DEPS_PREFIX}/include")
+            target_link_libraries(webdav_roundtrip PRIVATE "${CR_DEPS_PREFIX}/lib/libcurl.a"
+                "${CR_DEPS_PREFIX}/lib/libssl.a" "${CR_DEPS_PREFIX}/lib/libcrypto.a")
+        else()
+            target_link_libraries(webdav_roundtrip PRIVATE CURL::libcurl)
+        endif()
+        add_test(NAME webdav_integration COMMAND ${CR_DAV_PYTHON} ${CMAKE_SOURCE_DIR}/tests/webdav_integration.py
+            $<TARGET_FILE:cloud_redirect_cli> $<TARGET_FILE:webdav_roundtrip>)
+        set_tests_properties(webdav_integration PROPERTIES TIMEOUT 75)
+    endif()
+endif()
+
 if(EXISTS ${CMAKE_SOURCE_DIR}/tests/autocloud_native_tests.cpp)
     add_compile_definitions(CR_RELEASE_VERSION="${CR_RELEASE_VERSION}")
     if(WIN32)

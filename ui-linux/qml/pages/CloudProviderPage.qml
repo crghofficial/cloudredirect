@@ -12,13 +12,34 @@ Page {
         { value: "gdrive", name: "Google Drive", desc: "Sync saves to your Google Drive account." },
         { value: "onedrive", name: "OneDrive", desc: "Sync saves to your Microsoft OneDrive account." },
         { value: "r2", name: "Cloudflare R2", desc: "Sync saves to a Cloudflare R2 bucket (S3-compatible)." },
-        { value: "s3", name: "S3 Compatible", desc: "Sync saves to any S3-compatible service (AWS S3, MinIO, Backblaze B2, Wasabi, self-hosted)." }
+        { value: "s3", name: "S3 Compatible", desc: "Sync saves to any S3-compatible service (AWS S3, MinIO, Backblaze B2, Wasabi, self-hosted)." },
+        { value: "webdav", name: "WebDAV", desc: "同步到 WebDAV 服务器。测试并保存成功后才会切换当前云服务。" }
     ]
 
     property bool comboReady: false
 
     // True while a credential save + connection test is in flight (disables Save).
     property bool saving: false
+    property bool davSaved: false
+
+    function loadWebDav() {
+        if (!backend) return
+        var profile = backend.webDavProfile()
+        davSaved = !!profile.endpoint
+        davEndpoint.text = profile.endpoint || ""
+        davDirectory.text = profile.directory || "CloudRedirect/"
+        davUser.text = profile.username || ""
+        davAnonymous.checked = profile.anonymous === true
+        davPassword.clear()
+    }
+
+    function submitWebDav(save) {
+        if (saving || !backend) return
+        saving = true
+        statusText.text = "正在验证 WebDAV 读写权限…"
+        backend.configureWebDav(davEndpoint.text, davDirectory.text, davUser.text,
+                                davPassword.text, davAnonymous.checked, save)
+    }
     
     // Track auth state locally so bindings update when settingsChanged fires
     property bool gdriveAuth: backend ? backend.isProviderAuthenticated("gdrive") : false
@@ -243,11 +264,16 @@ Page {
             refreshAuthState()
             loadGDriveOAuthForm()
             // Keep combo in sync with backend
-            if (comboReady) {
+            if (comboReady && currentProvider().value !== "webdav") {
                 var expected = currentProviderIndex()
                 if (providerCombo.currentIndex !== expected)
                     providerCombo.currentIndex = expected
             }
+        }
+        function onWebDavFinished(saved, ok, message) {
+            saving = false
+            statusText.text = message
+            if (saved && ok) loadWebDav()
         }
         // Result of the on-save connection test for R2/S3.
         function onProviderTestFinished(provider, ok, error) {
@@ -306,15 +332,21 @@ Page {
 
                     ComboBox {
                         id: providerCombo
+                        objectName: "providerCombo"
+                        enabled: !saving
                         Layout.fillWidth: true
                         model: providers.map(p => p.name)
                         Component.onCompleted: {
-                            comboReady = true
                             currentIndex = currentProviderIndex()
+                            comboReady = true
+                            if (currentProvider().value === "webdav") loadWebDav()
                         }
-                        onCurrentIndexChanged: {
+                        onActivated: {
                             if (comboReady && currentIndex >= 0 && backend) {
-                                backend.providerName = providers[currentIndex].value
+                                statusText.text = ""
+                                davPassword.clear()
+                                if (currentProvider().value === "webdav") loadWebDav()
+                                else backend.providerName = currentProvider().value
                             }
                         }
                     }
@@ -357,11 +389,69 @@ Page {
                             if (provider.value === "onedrive" && onedriveAuth) return "Authenticated"
                             if (provider.value === "r2") return r2Auth ? "Credentials saved" : "No credentials saved"
                             if (provider.value === "s3") return s3Auth ? "Credentials saved" : "No credentials saved"
+                            if (provider.value === "webdav") return davSaved ? "已保存 WebDAV 配置" : "尚未配置 WebDAV"
                             return "Not authenticated"
                         }
                         opacity: 0.7
                         wrapMode: Text.WordWrap
                         Layout.fillWidth: true
+                    }
+                }
+            }
+
+            Frame {
+                visible: currentProvider().value === "webdav"
+                enabled: !saving
+                Layout.fillWidth: true
+                Layout.leftMargin: 20
+                Layout.rightMargin: 20
+                ColumnLayout {
+                    width: parent.width
+                    spacing: 8
+                    Label { text: "WebDAV 服务器地址"; font.bold: true }
+                    TextField {
+                        id: davEndpoint
+                        objectName: "davEndpoint"
+                        placeholderText: "https://dav.example.com/dav/"
+                        Layout.fillWidth: true
+                        selectByMouse: true
+                    }
+                    Label { text: "远程存档子目录（不存在时自动创建）" }
+                    TextField {
+                        id: davDirectory
+                        objectName: "davDirectory"
+                        Layout.fillWidth: true
+                        selectByMouse: true
+                    }
+                    CheckBox {
+                        id: davAnonymous
+                        objectName: "davAnonymous"
+                        text: "匿名访问"
+                        onToggled: davPassword.clear()
+                    }
+                    TextField {
+                        id: davUser
+                        visible: !davAnonymous.checked
+                        placeholderText: "用户名"
+                        Layout.fillWidth: true
+                    }
+                    TextField {
+                        id: davPassword
+                        visible: !davAnonymous.checked
+                        placeholderText: davSaved ? "留空使用同一配置的密钥环条目" : "密码或应用专用密码"
+                        echoMode: TextInput.Password
+                        Layout.fillWidth: true
+                    }
+                    Label {
+                        text: "使用 HTTPS 并校验证书。密码仅保存到系统密钥环。测试会在该目录中写入、读回并删除临时文件。"
+                        wrapMode: Text.WordWrap
+                        Layout.fillWidth: true
+                        opacity: 0.8
+                    }
+                    Button {
+                        objectName: "davTest"
+                        text: "测试连接"
+                        onClicked: submitWebDav(false)
                     }
                 }
             }
@@ -814,6 +904,8 @@ Page {
 
             Label {
                 id: statusText
+                objectName: "providerStatus"
+                textFormat: Text.PlainText
                 text: ""
                 visible: text !== ""
                 wrapMode: Text.WordWrap
@@ -865,12 +957,18 @@ Page {
                 Item { Layout.fillWidth: true }
 
                 Button {
-                    text: saving ? "Testing connection..." : "Save"
+                    objectName: "providerSave"
+                    text: currentProvider().value === "webdav" ? (saving ? "正在验证…" : "保存并启用") : (saving ? "Testing connection..." : "Save")
                     highlighted: true
                     enabled: !saving
                     onClicked: {
                         if (!backend) return
                         var p = currentProvider().value
+
+                        if (p === "webdav") {
+                            submitWebDav(true)
+                            return
+                        }
 
                         if (p === "s3") {
                             var okS3 = backend.saveS3Credentials(

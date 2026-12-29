@@ -8,6 +8,9 @@
 #include "local_storage.h"
 #include "pending_ops_journal.h"
 #include "cloud_provider.h"
+#ifdef CR_WEBDAV
+#include "webdav_provider.h"
+#endif
 #include "file_util.h"
 #include "json.h"
 #include "log.h"
@@ -363,7 +366,12 @@ std::string CmdDeleteRemoteApp(const std::string& provider, const std::string& a
     
     // List all files under accountId/appId/ and delete them
     std::string prefix = accountId + "/" + appId + "/";
-    auto files = prov->List(prefix);
+    std::vector<ICloudProvider::FileInfo> files;
+    bool complete = false;
+    if (!prov->ListChecked(prefix, files, &complete) || !complete) {
+        prov->Shutdown();
+        return JsonError("Incomplete remote listing; no files deleted");
+    }
     
     int deleted = 0;
     int failed = 0;
@@ -559,10 +567,11 @@ std::string CmdDownloadBlob(const std::string& provider, const std::string& acco
 
     std::string path = accountId + "/" + appId + "/" + blobName;
     std::vector<uint8_t> data;
-    bool ok = prov->Download(path, data);
+    auto status = prov->DownloadWithStatus(path, data);
     prov->Shutdown();
 
-    if (!ok) {
+    if (status == ICloudProvider::DownloadStatus::Error) return JsonError("Remote download failed");
+    if (status == ICloudProvider::DownloadStatus::Missing) {
         return JsonObject({
             {"success", JsonBool(false)},
             {"found", JsonBool(false)},
@@ -618,10 +627,13 @@ std::string CmdDeleteBlobs(const std::string& provider, const std::string& accou
         }
         
         std::string path = blobDir + name;
-        if (prov->Remove(path)) {
+        if (prov->Remove(path) || prov->CheckExists(path) == ICloudProvider::ExistsStatus::Missing) {
             deleted++;
         } else {
-            deleted++; // idempotent: treat absent as success
+            failed++;
+            if (!firstFailed) failedNames << ",";
+            failedNames << JsonString(name);
+            firstFailed = false;
         }
     }
     failedNames << "]";
@@ -1301,6 +1313,9 @@ static void PrintUsage() {
     fprintf(stderr, "Usage: cloud_redirect --cli <command> [args...]\n");
     fprintf(stderr, "\nCommands:\n");
     fprintf(stderr, "  auth-status <provider>                    Check authentication status\n");
+#ifdef CR_WEBDAV
+    fprintf(stderr, "  webdav-test | webdav-save                 Test or save WebDAV profile (JSON via stdin)\n");
+#endif
     fprintf(stderr, "  list-remote-apps <provider> <account_id>  List apps in cloud (full scan)\n");
     fprintf(stderr, "  list-remote-app-ids <provider> <account_id>  List app IDs in cloud (fast)\n");
     fprintf(stderr, "  list-remote-app-files <provider> <account_id> <app_id>  List every file path in one remote app\n");
@@ -1329,6 +1344,20 @@ int RunCli(int argc, char** argv) {
     const char* command = argv[2];
     std::string result;
     
+#ifdef CR_WEBDAV
+    if (strcmp(command, "webdav-test") == 0 || strcmp(command, "webdav-save") == 0) {
+        // A single bounded JSON line over stdin: never pass secrets in argv.
+        char input[16384];
+        if (argc != 3 || !fgets(input, sizeof(input), stdin) || (!strchr(input, '\n') && !feof(stdin))) {
+            result = JsonError("WebDAV requires a single JSON line on stdin");
+        } else {
+            WebDavProvider dav;
+            auto error = dav.Configure(Json::Parse(input), strcmp(command, "webdav-save") == 0
+                ? GetTokenPath("webdav") : std::string{});
+            result = error.empty() ? JsonSuccess() : JsonError(error);
+        }
+    } else
+#endif
     if (strcmp(command, "auth-status") == 0) {
         if (argc < 4) {
             fprintf(stderr, "Error: auth-status requires <provider>\n");

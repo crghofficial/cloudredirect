@@ -448,7 +448,7 @@ void Backend::loadConfig()
         m_notificationsEnabled ? "true" : "false");
 
     m_providerAuthenticated = false;
-    if (m_providerName == "gdrive" || m_providerName == "onedrive") {
+    if (m_providerName == "gdrive" || m_providerName == "onedrive" || m_providerName == "webdav") {
         m_providerAuthenticated = isProviderAuthenticated(m_providerName);
     } else if (m_providerName == "r2") {
         m_providerAuthenticated = r2CredentialsValid(r2CredentialPath());
@@ -509,6 +509,8 @@ void Backend::saveConfig()
             obj = doc.object();
     }
     
+    if (obj.value("provider").toString() == "webdav" && m_providerName != "webdav")
+        obj.remove("token_path");
     obj["provider"] = m_providerName;
     obj["sync_folder_path"] = m_syncFolderPath;
     if (m_gdriveOAuthMode == "custom")
@@ -552,8 +554,12 @@ QString Backend::storagePath() const { return m_storagePath; }
 bool Backend::isDeployed() const { return m_deployed; }
 
 QString Backend::providerName() const { return m_providerName; }
-void Backend::setProviderName(const QString &name) { 
-    m_providerName = name; 
+void Backend::setProviderName(const QString &name) {
+    if (m_providerName == "webdav" && name != "webdav") {
+        m_providerPath.clear();
+        m_providerAuthenticated = isProviderAuthenticated(name);
+    }
+    m_providerName = name;
     saveConfig();
 }
 QString Backend::providerPath() const { return m_providerPath; }
@@ -1081,8 +1087,8 @@ void Backend::fetchRemoteApps()
         return;
     }
 
-    // R2/S3: use CLI scan-all to list remote apps.
-    if (m_providerName == "r2" || m_providerName == "s3") {
+    // Storage backends managed by the native CLI.
+    if (m_providerName == "r2" || m_providerName == "s3" || m_providerName == "webdav") {
         fetchCliRemoteApps(m_providerName);
         return;
     }
@@ -1766,6 +1772,7 @@ bool Backend::isProviderAuthenticated(const QString &provider) const
     // "folder"/"local" don't authenticate.
     if (provider == "local" || provider == "folder")
         return false;
+    if (provider == "webdav") return !webDavProfile().isEmpty();
 
     // R2 uses static credentials in r2_credentials.json, not an OAuth token.
     if (provider == "r2")
@@ -2437,6 +2444,7 @@ QString Backend::providerLabel(const QString &provider) const
     if (provider == "onedrive") return "OneDrive";
     if (provider == "r2")       return "Cloudflare R2";
     if (provider == "s3")       return "S3 Compatible";
+    if (provider == "webdav")   return "WebDAV";
     if (provider == "folder")   return "Custom Folder";
     if (provider == "local")    return "Local Storage";
     return provider;
@@ -2451,6 +2459,7 @@ QString Backend::activeProvider() const
 // provider's token_path, then convention filename. Mirrors the native side.
 QString Backend::resolveTokenPath(const QString &provider) const
 {
+    if (provider == "webdav") return crConfigDir() + "/webdav.json";
     if (provider == "gdrive" && m_gdriveOAuthMode == "custom") {
         QString cid, csec;
         if (readGDriveCustomCredentials(cid, csec))
@@ -2711,6 +2720,66 @@ void Backend::scanProvider(const QString &provider)
     QStringList scanArgs;
     cliLaunch(cli, {"scan-all", provider}, scanProg, scanArgs);
     proc->start(scanProg, scanArgs);
+}
+
+QVariantMap Backend::webDavProfile() const
+{
+    QFile file(resolveTokenPath("webdav"));
+    if (!file.open(QIODevice::ReadOnly)) return {};
+    const auto o = QJsonDocument::fromJson(file.readAll()).object();
+    if (o.value("endpoint").toString().isEmpty() || o.value("directory").toString().isEmpty()) return {};
+    return {{"endpoint", o.value("endpoint").toString()}, {"directory", o.value("directory").toString()},
+            {"username", o.value("username").toString()}, {"anonymous", o.value("anonymous").toBool()}};
+}
+
+void Backend::configureWebDav(const QString &endpoint, const QString &directory,
+                              const QString &username, const QString &password,
+                              bool anonymous, bool save)
+{
+    const auto cli = cliExecutablePath();
+    if (m_testProc || cli.isEmpty()) {
+        emit webDavFinished(false, false, m_testProc ? "请等待上次测试结束。" : "请先部署支持 WebDAV 的 64 位核心和 CLI。");
+        return;
+    }
+    const QJsonObject draft{{"endpoint", endpoint.trimmed()}, {"directory", directory.trimmed()},
+                            {"username", anonymous ? QString() : username.trimmed()},
+                            {"password", anonymous ? QString() : password}, {"anonymous", anonymous}};
+    auto *proc = new QProcess(this);
+    m_testProc = proc;
+    auto finish = [this, proc](bool saved, bool ok, const QString &message) {
+        if (m_testProc != proc) return;
+        m_testProc = nullptr;
+        proc->deleteLater();
+        emit webDavFinished(saved, ok, message);
+    };
+    connect(proc, &QProcess::errorOccurred, this, [finish](QProcess::ProcessError code) {
+        if (code == QProcess::FailedToStart) finish(false, false, "无法启动 WebDAV 测试程序。");
+    });
+    connect(proc, &QProcess::finished, this, [this, proc, save, finish](int code, QProcess::ExitStatus status) {
+        if (m_testProc != proc) return;
+        const auto result = QJsonDocument::fromJson(proc->readAllStandardOutput()).object();
+        if (status != QProcess::NormalExit || code || !result.value("success").toBool()) {
+            finish(false, false, result.value("error").toString("测试失败，请确认核心和 CLI 均为 WebDAV 版本。"));
+            return;
+        }
+        if (save && !switchActiveProvider("webdav")) {
+            finish(false, false, "读写测试通过，但无法启用 WebDAV，请检查配置目录权限。");
+            return;
+        }
+        finish(save, true, save ? "WebDAV 已启用，重启 Steam 后生效。" : "测试通过：目录、上传、下载校验及删除正常。未切换云服务。");
+    });
+    QTimer::singleShot(90000, proc, [this, proc, finish] {
+        if (m_testProc != proc) return;
+        proc->kill();
+        finish(false, false, "WebDAV 测试超时，请检查网络和系统密钥环。");
+    });
+    QString program;
+    QStringList args;
+    cliLaunch(cli, {save ? "webdav-save" : "webdav-test"}, program, args);
+    proc->start(program, args);
+    // Keep the draft off the command line, disk and application logs.
+    proc->write(QJsonDocument(draft).toJson(QJsonDocument::Compact) + '\n');
+    proc->closeWriteChannel();
 }
 
 void Backend::testProviderConnection(const QString &provider)
@@ -2983,11 +3052,12 @@ bool Backend::switchActiveProvider(const QString &provider)
     const QString configPath = crConfigDir() + "/config.json";
     QJsonObject cfg;
     QFile cf(configPath);
-    if (cf.open(QIODevice::ReadOnly)) {
+    if (cf.exists()) {
+        if (!cf.open(QIODevice::ReadOnly)) return false;
         QJsonDocument d = QJsonDocument::fromJson(cf.readAll());
         cf.close();
-        if (d.isObject())
-            cfg = d.object();
+        if (!d.isObject()) return false;
+        cfg = d.object();
     }
     cfg["provider"]   = provider;
     cfg["token_path"] = tokenPath;
@@ -2999,23 +3069,13 @@ bool Backend::switchActiveProvider(const QString &provider)
 
     QDir().mkpath(crConfigDir());
     const QByteArray data = QJsonDocument(cfg).toJson();
-    const QString tempPath = configPath + ".tmp";
-    QFile w(tempPath);
-    if (!w.open(QIODevice::WriteOnly))
-        return false;
-    w.write(data);
-    w.close();
-    if (!QFile::rename(tempPath, configPath)) {
-        QFile::remove(configPath);
-        if (!QFile::rename(tempPath, configPath)) {
-            QFile::remove(tempPath);
-            return false;
-        }
-    }
+    QSaveFile w(configPath);
+    if (!w.open(QIODevice::WriteOnly) || w.write(data) != data.size() || !w.commit()) return false;
 
     // Reflect in the in-memory state + notify QML bindings.
     m_providerName = provider;
     m_providerPath = tokenPath;
+    m_providerAuthenticated = isProviderAuthenticated(provider);
     emit settingsChanged();
     return true;
 }

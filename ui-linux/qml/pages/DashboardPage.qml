@@ -82,6 +82,8 @@ Page {
                         text: {
                             if (!backend || !backend.providerName || backend.providerName === "local")
                                 return "Not configured"
+                            if (backend.providerName === "webdav")
+                                return providerAuth ? "WebDAV — 已配置" : "WebDAV — 尚未配置"
                             if (providerAuth)
                                 return formatProviderName(backend.providerName) + " — Authenticated"
                             return formatProviderName(backend.providerName) + " — Not authenticated"

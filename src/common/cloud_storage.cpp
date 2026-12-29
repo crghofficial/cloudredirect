@@ -6,6 +6,9 @@
 #include "onedrive_provider.h"
 #include "s3_provider.h"
 #include "r2_provider.h"
+#ifdef CR_WEBDAV
+#include "webdav_provider.h"
+#endif
 #include "cloud_metadata_paths.h"
 #include "cloud_staging.h"
 #include "file_util.h"
@@ -3256,6 +3259,9 @@ std::unique_ptr<ICloudProvider> CreateCloudProvider(const std::string& name) {
     if (lower == "s3") {
         return std::make_unique<S3Provider>();
     }
+#ifdef CR_WEBDAV
+    if (lower == "webdav") return std::make_unique<WebDavProvider>();
+#endif
     // Wire the auth-failure callback at construction so CloudProviderBase
     // doesn't reverse-depend on CloudStorage.
     auto wireAuthCallback = [](std::unique_ptr<CloudProviderBase> p)
@@ -3276,6 +3282,11 @@ std::unique_ptr<ICloudProvider> CreateCloudProvider(const std::string& name) {
 std::string ResolveProviderTokenPath(const std::string& configDir,
                                      const std::string& configJson,
                                      const std::string& provider) {
+#ifdef CR_WEBDAV
+    // A WebDAV profile contains only connection metadata. Never reuse an
+    // OAuth path left behind by a previously selected provider.
+    if (provider == "webdav") return configDir + "webdav.json";
+#endif
     if (provider == "gdrive" && !configJson.empty()) {
         Json::Value root = Json::Parse(configJson);
         if (root.type == Json::Type::Object &&

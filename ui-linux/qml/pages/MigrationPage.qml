@@ -11,7 +11,8 @@ Page {
         { value: "gdrive",   name: "Google Drive" },
         { value: "onedrive", name: "OneDrive" },
         { value: "r2",       name: "Cloudflare R2" },
-        { value: "s3",       name: "S3 Compatible" }
+        { value: "s3",       name: "S3 Compatible" },
+        { value: "webdav",   name: "WebDAV" }
     ]
 
     // UI phase: "config" | "progress" | "result"
